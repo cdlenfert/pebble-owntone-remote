@@ -4,6 +4,7 @@
 #include "player.h"
 #include "../message_keys.h"
 #include "../messaging.h"
+#include "../app_auto_close.h"
 
 static Window *s_window;
 static MenuLayer *s_menu_layer;
@@ -19,6 +20,7 @@ static void search_results_handler(int count, char *titles[], char *uris[]) {
 }
 
 static void dictation_callback(DictationSession *session, DictationSessionStatus status, char *transcription, void *context) {
+  app_auto_close_reset();
   if (status == DictationSessionStatusSuccess && transcription) {
     message_set_results_callback(search_results_handler);
     message_send_search(s_selected_type, transcription);
@@ -36,6 +38,7 @@ static void menu_draw_row(GContext *ctx, const Layer *cell_layer, MenuIndex *cel
 }
 
 static void menu_select(MenuLayer *menu_layer, MenuIndex *cell_index, void *data) {
+  app_auto_close_reset();
   s_selected_type = (ContentType)cell_index->row;
   
   if (s_dictation) {
@@ -47,6 +50,10 @@ static void menu_select_long(MenuLayer *menu_layer, MenuIndex *cell_index, void 
   player_window_push();
 }
 
+static void menu_selection_changed(MenuLayer *menu_layer, MenuIndex new_index, MenuIndex old_index, void *data) {
+  app_auto_close_reset();
+}
+
 static void window_load(Window *window) {
   Layer *window_layer = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(window_layer);
@@ -56,7 +63,8 @@ static void window_load(Window *window) {
     .get_num_rows = menu_get_num_rows,
     .draw_row = menu_draw_row,
     .select_click = menu_select,
-    .select_long_click = menu_select_long
+    .select_long_click = menu_select_long,
+    .selection_changed = menu_selection_changed
   });
   menu_layer_set_click_config_onto_window(s_menu_layer, window);
   layer_add_child(window_layer, menu_layer_get_layer(s_menu_layer));

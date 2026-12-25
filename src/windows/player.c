@@ -60,7 +60,6 @@ static void logo_overlay_dismiss(void *data) {
 
 // Optimistic UI flag for launching from queue
 static bool s_force_initial_playing = false;
-static bool s_delay_next_appear_retry = false;
 
 // Transient flag to enforce "Playing" state visually during track changes
 // This prevents the icon from flickering to "Play" (Stopped) if the server momentarily reports stopped state
@@ -78,7 +77,6 @@ static Layer *s_vol_digit_layer = NULL;
 static char   s_vol_digit_text[5];   // fits "100\0"
 static bool   s_vol_digit_visible = false;
 static AppTimer *s_mode_timer = NULL;
-static AppTimer *s_poll_timer = NULL;
 static AppTimer *s_state_retry_timer = NULL;
 static int s_state_retry_attempts = 0;
 static AppTimer *s_volume_repeat_timer = NULL;
@@ -86,7 +84,7 @@ static bool s_volume_up_held = false;
 static bool s_volume_down_held = false;
 
 // Auto-close configuration for battery optimization
-static int s_auto_close_timeout_seconds = 0; // 0 = never auto-close
+static int s_auto_close_timeout_seconds = DEFAULT_PLAYER_AUTO_CLOSE_S; // 0 = never auto-close
 static AppTimer *s_auto_close_timer = NULL;
 
 // Dynamic layout constants
@@ -216,13 +214,6 @@ static void cancel_mode_timer(void) {
   }
 }
 
-static void cancel_poll_timer(void) {
-  if (s_poll_timer) {
-    app_timer_cancel(s_poll_timer);
-    s_poll_timer = NULL;
-  }
-}
-
 static void cancel_auto_close_timer(void) {
   if (s_auto_close_timer) {
     app_timer_cancel(s_auto_close_timer);
@@ -241,10 +232,10 @@ static void reset_auto_close_timer(void) {
   }
 }
 
-// Retry/backoff for initial player state requests
-#define STATE_RETRY_INITIAL_MS 100
-#define STATE_RETRY_MAX_ATTEMPTS 5
-#define STATE_RETRY_DELAYS_MS { 100, 200, 500, 1000, 2000 }
+// The phone pushes state changes on its own once asked. These retries only
+// cover the phone app still starting up when the player opens.
+#define STATE_RETRY_MAX_ATTEMPTS 4
+#define STATE_RETRY_STEP_MS 1000
 
 static void cancel_state_retry(void) {
   if (s_state_retry_timer) {
@@ -256,59 +247,38 @@ static void cancel_state_retry(void) {
 
 static void state_retry_callback(void *data) {
   s_state_retry_timer = NULL;
-
-  // If we've exhausted attempts, give up
-  if (s_state_retry_attempts >= STATE_RETRY_MAX_ATTEMPTS) {
-    return;
-  }
-
-  // Send another request
   message_send_command(CMD_GET_PLAYER_STATE);
-  s_state_retry_attempts++;
-
-  // Use predefined retry delays
-  static const int retry_delays[] = STATE_RETRY_DELAYS_MS;
-  if (s_state_retry_attempts < STATE_RETRY_MAX_ATTEMPTS) {
-    int delay_ms = retry_delays[s_state_retry_attempts];
-    s_state_retry_timer = app_timer_register(delay_ms, state_retry_callback, NULL);
+  if (++s_state_retry_attempts < STATE_RETRY_MAX_ATTEMPTS) {
+    s_state_retry_timer = app_timer_register(
+        STATE_RETRY_STEP_MS * (s_state_retry_attempts + 1), state_retry_callback, NULL);
   }
 }
 
-static void start_state_retry(void) {
+// Ask for the current state now, and again if nothing comes back.
+static void request_state(void) {
   cancel_state_retry();
-  s_state_retry_attempts = 0;
-  s_state_retry_timer = app_timer_register(STATE_RETRY_INITIAL_MS, state_retry_callback, NULL);
-}
-
-static void poll_callback(void *data) {
-  APP_LOG(APP_LOG_LEVEL_DEBUG, "poll_callback running");
-  s_poll_timer = NULL;
   message_send_command(CMD_GET_PLAYER_STATE);
-  
-  // Self-sustaining polling - reschedule based on current state
-  // This runs independently of state updates to avoid reset races
-  if (s_player_state == PLAYER_STATE_PLAYING) {
-    s_poll_timer = app_timer_register(3000, poll_callback, NULL);
-  } else {
-    s_poll_timer = app_timer_register(10000, poll_callback, NULL);
-  }
+  s_state_retry_timer = app_timer_register(STATE_RETRY_STEP_MS, state_retry_callback, NULL);
 }
 
-static void defer_polling(int delay_ms) {
-  cancel_poll_timer();
-  s_poll_timer = app_timer_register(delay_ms, poll_callback, NULL);
+void player_clear_transient_playing_state(void) {
+  s_transient_playing_state = false;
+  if (s_transient_playing_timer) {
+    app_timer_cancel(s_transient_playing_timer);
+    s_transient_playing_timer = NULL;
+  }
 }
 
 static void transient_playing_timer_callback(void *data) {
   s_transient_playing_timer = NULL;
   s_transient_playing_state = false;
+  // Show the last state the server reported, which was masked until now
+  message_replay_player_state();
 }
 
 void player_set_transient_playing_state(void) {
+  player_clear_transient_playing_state();
   s_transient_playing_state = true;
-  if (s_transient_playing_timer) {
-    app_timer_cancel(s_transient_playing_timer);
-  }
   // Enforce "Playing" visual state for 8 seconds (allow for slow server response)
   s_transient_playing_timer = app_timer_register(8000, transient_playing_timer_callback, NULL);
 }
@@ -326,8 +296,6 @@ static void auto_close_timer_callback(void *data) {
   APP_LOG(APP_LOG_LEVEL_INFO, "Auto-close timeout reached, closing player window");
   s_auto_close_timer = NULL;
   
-  // Stop all polling before closing window
-  cancel_poll_timer();
   cancel_mode_timer();
   cancel_state_retry();
   
@@ -338,13 +306,9 @@ static void auto_close_timer_callback(void *data) {
 }
 
 static void start_auto_close_timer(void) {
-  APP_LOG(APP_LOG_LEVEL_INFO, "start_auto_close_timer called, timeout=%d", s_auto_close_timeout_seconds);
+  cancel_auto_close_timer();
   if (s_auto_close_timeout_seconds > 0) {
-    cancel_auto_close_timer();
     s_auto_close_timer = app_timer_register(s_auto_close_timeout_seconds * 1000, auto_close_timer_callback, NULL);
-    APP_LOG(APP_LOG_LEVEL_INFO, "Auto-close timer started for %d seconds", s_auto_close_timeout_seconds);
-  } else {
-    APP_LOG(APP_LOG_LEVEL_INFO, "Auto-close timer NOT started (timeout=0)");
   }
 }
 
@@ -394,7 +358,10 @@ static void player_state_handler(PlayerState state, const char *track, const cha
     s_player_state = state;
   }
   
-  s_current_volume = volume;
+  // Don't let an update that crossed paths with a button press undo it
+  if (s_control_mode != CONTROL_MODE_VOLUME && !s_volume_repeat_timer) {
+    s_current_volume = volume;
+  }
   
   text_layer_set_text(s_track_layer, track && track[0] ? track : "No track");
   text_layer_set_text(s_artist_layer, artist ? artist : "");
@@ -403,29 +370,6 @@ static void player_state_handler(PlayerState state, const char *track, const cha
 
   // Update UI immediately on state change
   update_action_bar();
-  
-  // Don't restart polling here - let it run independently to avoid timer reset races
-  // The polling callback will adapt intervals based on s_player_state
-}
-
-static void player_status_handler(int status) {
-  // Status response from JS bridge. A value of 1 indicates success/acknowledgement.
-  // If we receive a generic acknowledgement, cancel any outstanding state retries
-  // since the JS bridge has received our request and will (or already did) send state.
-  if (status == 1) {
-    cancel_state_retry();
-    return;
-  }
-
-  // Non-OK status for play/pause toggles: revert optimistic icon change
-  if (status != 1) {
-    if (s_player_state == PLAYER_STATE_PLAYING) {
-      s_player_state = PLAYER_STATE_PAUSED;
-    } else {
-      s_player_state = PLAYER_STATE_PLAYING;
-    }
-    update_action_bar();
-  }
 }
 
 static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
@@ -444,7 +388,6 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
     update_action_bar();
     message_send_command(CMD_PREVIOUS);
     message_vibrate_light();
-    defer_polling(1000); // Delay polling to allow server state to update
     player_set_transient_playing_state();
   }
 }
@@ -463,8 +406,7 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
       update_action_bar();
       message_send_command(CMD_PLAY);
       message_vibrate_light();
-      defer_polling(1000); // Delay polling
-      player_set_transient_playing_state();
+        player_set_transient_playing_state();
     }
   } else {
     // Volume mode: Play/Pause toggle
@@ -472,6 +414,7 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
       s_player_state = PLAYER_STATE_PAUSED;
       update_action_bar();
       message_send_command(CMD_PAUSE);
+      player_clear_transient_playing_state();
     } else {
       s_player_state = PLAYER_STATE_PLAYING;
       update_action_bar();
@@ -480,7 +423,6 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
     }
     message_vibrate_light();
     start_mode_timer();
-    defer_polling(1000); // Delay polling
   }
 }
 
@@ -500,7 +442,6 @@ static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
     update_action_bar();
     message_send_command(CMD_NEXT);
     message_vibrate_light();
-    defer_polling(1000); // Delay polling to allow server state to update
     player_set_transient_playing_state();
   }
 }
@@ -694,55 +635,29 @@ static void window_load(Window *window) {
   // Initial layout with default text
   reflow_layout();
 
-  // Set callbacks and request player state. Use any cached state first to
-  // avoid the race where JS replies while the player UI isn't registered.
-  message_set_player_callback(player_state_handler);
-
-  // Handle launch from queue (Optimistic UI)
+  // window_appear registers for updates and requests fresh state
   if (s_force_initial_playing) {
-    s_player_state = PLAYER_STATE_PLAYING;
+    // Launched from queue (optimistic UI): skip the cache, it has the old track
     s_force_initial_playing = false;
+    s_player_state = PLAYER_STATE_PLAYING;
 
     // Maintain playing state even if server initially reports stopped
     player_set_transient_playing_state();
 
     // Show "Loading..." to confirm action
     text_layer_set_text(s_track_layer, "Loading...");
-    text_layer_set_text(s_artist_layer, "");
-    text_layer_set_text(s_album_layer, "");
     reflow_layout();
-    update_action_bar();
-    
-    // Request fresh state immediately, skip cache
-    message_send_command(CMD_GET_PLAYER_STATE);
-    start_state_retry();
-  }
-  
-  message_set_status_callback(player_status_handler);
-  
-  // Always start polling - it will detect state changes
-  s_poll_timer = app_timer_register(3000, poll_callback, NULL);
-
-  if (message_has_cached_player_state()) {
+  } else if (message_has_cached_player_state()) {
+    // Show the last known state while the request is in progress
     PlayerState cs = PLAYER_STATE_STOPPED;
     int vol = 50;
     message_get_cached_player_state(&cs, NULL, NULL, NULL, &vol);
-    APP_LOG(APP_LOG_LEVEL_INFO, "player: using cached player state on load");
     player_state_handler(cs, message_get_cached_track(), message_get_cached_artist(), message_get_cached_album(), vol);
-    // Request fresh state since cache might be stale
-    message_send_command(CMD_GET_PLAYER_STATE);
-  } else {
-    // No cached state - request immediate state and start retry
-    message_send_command(CMD_GET_PLAYER_STATE);
-    start_state_retry();
   }
-  // Don't call update_action_bar here - it's already called by player_state_handler
-  // or will be called when state arrives
 }
 
 static void window_unload(Window *window) {
-  message_set_player_callback(NULL);
-  message_set_status_callback(NULL);
+  message_clear_player_callback(player_state_handler);
 
 #if !defined(PBL_PLATFORM_APLITE)
   if (s_logo_timer) { app_timer_cancel(s_logo_timer); s_logo_timer = NULL; }
@@ -753,7 +668,6 @@ static void window_unload(Window *window) {
   hide_vol_digit_layer();
   cancel_mode_timer();
   cancel_state_retry();
-  cancel_poll_timer();
   cancel_volume_repeat_timer();
   
   text_layer_destroy(s_track_layer);
@@ -802,44 +716,21 @@ static void window_appear(Window *window) {
   }
 #endif
 
-  // Callbacks already set in window_load, just ensure they're still set
   message_set_player_callback(player_state_handler);
-  message_set_status_callback(player_status_handler);
   
   // Reset to transport mode
   cancel_mode_timer();
   s_control_mode = CONTROL_MODE_TRANSPORT;
   update_action_bar();
   
-  if (s_transient_playing_timer) {
-    app_timer_cancel(s_transient_playing_timer);
-    s_transient_playing_timer = NULL;
-  }
-  // Start polling if not already running
-  if (!s_poll_timer) {
-    s_poll_timer = app_timer_register(3000, poll_callback, NULL);
-  }
-  
   // Start auto-close timer for battery optimization
   start_auto_close_timer();
   
-  // Request fresh state with retry mechanism
-  if (s_delay_next_appear_retry) {
-    // We just launched from queue, delay the check to let server update
-    s_delay_next_appear_retry = false;
-    cancel_state_retry();
-    s_state_retry_attempts = 0;
-    // Delay 1 second before first check
-    s_state_retry_timer = app_timer_register(1000, state_retry_callback, NULL); 
-  } else {
-    start_state_retry();
-  }
+  request_state();
 }
 
 static void window_disappear(Window *window) {
-  // Stop polling when window is not visible
   app_auto_close_start();
-  cancel_poll_timer();
   cancel_mode_timer();
   hide_vol_digit_layer();
   cancel_volume_repeat_timer();
@@ -864,21 +755,21 @@ void player_set_launch_state_playing(void) {
   s_force_initial_playing = true;
 }
 
+void player_init(void) {
+  if (persist_exists(PERSIST_KEY_PLAYER_AUTO_CLOSE)) {
+    s_auto_close_timeout_seconds = persist_read_int(PERSIST_KEY_PLAYER_AUTO_CLOSE);
+  }
+}
+
 void player_set_auto_close_timeout(int timeout_seconds) {
+  if (timeout_seconds == s_auto_close_timeout_seconds) return;
   s_auto_close_timeout_seconds = timeout_seconds;
-  APP_LOG(APP_LOG_LEVEL_INFO, "Player auto-close timeout set to %d seconds", timeout_seconds);
-  
-  // If player window is currently visible, restart timer with new timeout
-  bool window_exists = (s_window != NULL);
-  bool is_top = window_exists && (window_stack_get_top_window() == s_window);
-  APP_LOG(APP_LOG_LEVEL_INFO, "Window state: exists=%d, is_top=%d", window_exists, is_top);
-  
-  if (is_top) {
-    APP_LOG(APP_LOG_LEVEL_INFO, "Player window is visible, restarting timer");
+  persist_write_int(PERSIST_KEY_PLAYER_AUTO_CLOSE, timeout_seconds);
+
+  // If the player is showing, restart its timer with the new timeout
+  if (s_window && window_stack_get_top_window() == s_window) {
     cancel_auto_close_timer();
     start_auto_close_timer();
-  } else {
-    APP_LOG(APP_LOG_LEVEL_INFO, "Player window not visible yet, timer will start on appear");
   }
 }
 

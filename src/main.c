@@ -12,6 +12,7 @@ static void push_player(void *data) {
 static void init(void) {
   APP_LOG(APP_LOG_LEVEL_INFO, "main: init() start");
   app_auto_close_init();
+  player_init();
   message_init();
   APP_LOG(APP_LOG_LEVEL_INFO, "main: message_init() returned");
   // Push main menu silently (no slide animation) so it sits beneath the

@@ -7,6 +7,7 @@
 #include "favorites.h"
 #include "queue.h"
 #include "../app_auto_close.h"
+#include "../messaging.h"
 
 static Window *s_window;
 static MenuLayer *s_menu_layer;
@@ -157,6 +158,8 @@ static void window_appear(Window *window) {
     layer_add_child(window_layer, menu_layer_get_layer(s_menu_layer));
   }
   app_auto_close_start();
+  // Nothing here shows player state, so let the phone go quiet
+  message_stop_player_updates();
 }
 
 void main_menu_push_silent(void) {

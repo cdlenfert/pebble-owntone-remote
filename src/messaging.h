@@ -10,15 +10,17 @@ void message_deinit(void);
 typedef void (*PlayerStateCallback)(PlayerState state, const char *track, const char *artist, const char *album, int volume);
 typedef void (*SearchResultsCallback)(int count, char *titles[], char *uris[]);
 typedef void (*OutputsCallback)(int count, char *names[], char *ids[], int volumes[], bool enabled[]);
-typedef void (*StatusCallback)(int status);
 typedef void (*FavoritesCallback)(int count, char *names[], int types[]);
 typedef void (*QueueCallback)(int count, char *titles[], char *artists[], int item_ids[], int selected_index);
 
 // Register callbacks
 void message_set_player_callback(PlayerStateCallback callback);
+// Unregister only if `callback` is still the registered one. A popped window
+// unloads after the next window appears, so a plain NULL would wipe out the
+// callback the new window just registered.
+void message_clear_player_callback(PlayerStateCallback callback);
 void message_set_results_callback(SearchResultsCallback callback);
 void message_set_outputs_callback(OutputsCallback callback);
-void message_set_status_callback(StatusCallback callback);
 void message_set_favorites_callback(FavoritesCallback callback);
 void message_set_queue_callback(QueueCallback callback);
 
@@ -33,8 +35,14 @@ const char *message_get_cached_track(void);
 const char *message_get_cached_artist(void);
 const char *message_get_cached_album(void);
 
-// Send messages to phone
+// Deliver the cached state to the registered player callback again.
+void message_replay_player_state(void);
+
+// Send messages to phone. Commands are queued and sent one at a time, so
+// callers don't need to space them out.
 void message_send_command(CommandType cmd);
+// Stop player updates from the phone, if any were requested.
+void message_stop_player_updates(void);
 void message_send_search(ContentType type, const char *query);
 void message_send_random(ContentType type);
 void message_send_add_to_queue(const char *uri, ContentType type);

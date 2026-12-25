@@ -13,7 +13,6 @@ static void outbox_sent_callback(DictionaryIterator *iterator, void *context);
 static PlayerStateCallback s_player_callback = NULL;
 static SearchResultsCallback s_results_callback = NULL;
 static OutputsCallback s_outputs_callback = NULL;
-static StatusCallback s_status_callback = NULL;
 static FavoritesCallback s_favorites_callback = NULL;
 static QueueCallback s_queue_callback = NULL;
 
@@ -27,12 +26,40 @@ static int s_cached_volume = 50;
 // Vibration setting received from phone (1=default,2=strong,3=off)
 static int s_vibration_level = VIBRATION_DEFAULT;
 
+// ── Outgoing command queue ───────────────────────────────────────────────────
+// AppMessage has a single outbox; app_message_outbox_begin() fails while a
+// message is in flight. Commands wait here and go out one at a time.
+
+#define SEND_QUEUE_LENGTH  8
+#define SEND_MAX_ATTEMPTS  3
+#define SEND_RETRY_MS      300
+#define NO_TYPE            0xFF
+
+typedef struct {
+  uint8_t cmd;
+  uint8_t type;       // ContentType, or NO_TYPE
+  uint8_t str_key;    // key for str (ignored when str is NULL)
+  uint8_t value_key;  // key for value, or 0 for none
+  int32_t value;
+  char   *str;        // heap copy, owned by the queue
+} PendingCommand;
+
+static PendingCommand s_send_queue[SEND_QUEUE_LENGTH];
+static int s_send_count = 0;
+static int s_send_attempts = 0;
+static bool s_send_in_flight = false;  // s_send_queue[0] is in the outbox
+static AppTimer *s_send_timer = NULL;
+static bool s_updates_requested = false;
+
 void message_init(void) {
   APP_LOG(APP_LOG_LEVEL_INFO, "messaging: message_init() called");
   app_message_register_inbox_received(inbox_received_callback);
   app_message_register_inbox_dropped(inbox_dropped_callback);
   app_message_register_outbox_failed(outbox_failed_callback);
   app_message_register_outbox_sent(outbox_sent_callback);
+  if (persist_exists(PERSIST_KEY_VIBRATION)) {
+    s_vibration_level = persist_read_int(PERSIST_KEY_VIBRATION);
+  }
   app_message_open(PLATFORM_INBOX_SIZE, PLATFORM_OUTBOX_SIZE);
   APP_LOG(APP_LOG_LEVEL_INFO, "messaging: app_message_open() done");
 }
@@ -45,16 +72,16 @@ void message_set_player_callback(PlayerStateCallback callback) {
   s_player_callback = callback;
 }
 
+void message_clear_player_callback(PlayerStateCallback callback) {
+  if (s_player_callback == callback) s_player_callback = NULL;
+}
+
 void message_set_results_callback(SearchResultsCallback callback) {
   s_results_callback = callback;
 }
 
 void message_set_outputs_callback(OutputsCallback callback) {
   s_outputs_callback = callback;
-}
-
-void message_set_status_callback(StatusCallback callback) {
-  s_status_callback = callback;
 }
 
 void message_set_favorites_callback(FavoritesCallback callback) {
@@ -65,106 +92,132 @@ void message_set_queue_callback(QueueCallback callback) {
   s_queue_callback = callback;
 }
 
-void message_send_command(CommandType cmd) {
+static void send_queue_remove(int index) {
+  if (index == 0) s_send_attempts = 0;
+  free(s_send_queue[index].str);
+  s_send_count--;
+  memmove(&s_send_queue[index], &s_send_queue[index + 1],
+          (s_send_count - index) * sizeof(PendingCommand));
+}
+
+static void send_queue_pump(void);
+
+static void send_timer_callback(void *data) {
+  s_send_timer = NULL;
+  send_queue_pump();
+}
+
+static void send_queue_pump(void) {
+  if (s_send_in_flight || s_send_timer || s_send_count == 0) return;
+
+  PendingCommand *p = &s_send_queue[0];
   DictionaryIterator *out;
   if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, cmd);
-    app_message_outbox_send();
+    dict_write_uint8(out, KEY_CMD, p->cmd);
+    if (p->type != NO_TYPE) dict_write_uint8(out, KEY_TYPE, p->type);
+    if (p->str) dict_write_cstring(out, p->str_key, p->str);
+    if (p->value_key) dict_write_int32(out, p->value_key, p->value);
+    if (app_message_outbox_send() == APP_MSG_OK) {
+      s_send_in_flight = true;
+      return;
+    }
   }
+  // Outbox unavailable: count it as an attempt so a dead link can't loop forever
+  if (++s_send_attempts >= SEND_MAX_ATTEMPTS) {
+    send_queue_remove(0);
+  }
+  s_send_timer = app_timer_register(SEND_RETRY_MS, send_timer_callback, NULL);
+}
+
+// True if a queued command `a` is made obsolete by a newer command `b`.
+static bool command_supersedes(const PendingCommand *a, uint8_t b, const char *b_str) {
+  switch (b) {
+    case CMD_GET_PLAYER_STATE:
+    case CMD_STOP_UPDATES:
+      return a->cmd == CMD_GET_PLAYER_STATE || a->cmd == CMD_STOP_UPDATES;
+    case CMD_SET_VOLUME:
+    case CMD_GET_OUTPUTS:
+    case CMD_GET_QUEUE:
+    case CMD_GET_FAVORITES:
+      return a->cmd == b;
+    case CMD_SET_OUTPUT_VOLUME:
+      return a->cmd == b && a->str && b_str && strcmp(a->str, b_str) == 0;
+    default:
+      return false;
+  }
+}
+
+static void send_queue_add(uint8_t cmd, uint8_t type, uint8_t str_key, const char *str,
+                           uint8_t value_key, int32_t value) {
+  for (int i = s_send_count - 1; i >= (s_send_in_flight ? 1 : 0); i--) {
+    if (command_supersedes(&s_send_queue[i], cmd, str)) send_queue_remove(i);
+  }
+  if (s_send_count >= SEND_QUEUE_LENGTH) {
+    APP_LOG(APP_LOG_LEVEL_WARNING, "Send queue full, dropped command %d", cmd);
+    return;
+  }
+  char *copy = NULL;
+  if (str) {
+    copy = malloc(strlen(str) + 1);
+    if (!copy) return;
+    strcpy(copy, str);
+  }
+  s_send_queue[s_send_count++] = (PendingCommand){
+    .cmd = cmd, .type = type, .str_key = str_key,
+    .value_key = value_key, .value = value, .str = copy
+  };
+  send_queue_pump();
+}
+
+void message_send_command(CommandType cmd) {
+  if (cmd == CMD_GET_PLAYER_STATE) s_updates_requested = true;
+  send_queue_add(cmd, NO_TYPE, 0, NULL, 0, 0);
+}
+
+void message_stop_player_updates(void) {
+  if (!s_updates_requested) return;
+  s_updates_requested = false;
+  message_send_command(CMD_STOP_UPDATES);
 }
 
 void message_send_search(ContentType type, const char *query) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_SEARCH);
-    dict_write_uint8(out, KEY_TYPE, type);
-    dict_write_cstring(out, KEY_QUERY, query);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_SEARCH, type, KEY_QUERY, query, 0, 0);
 }
 
 void message_send_random(ContentType type) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_RANDOM);
-    dict_write_uint8(out, KEY_TYPE, type);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_RANDOM, type, 0, NULL, 0, 0);
 }
 
 void message_send_add_to_queue(const char *uri, ContentType type) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_ADD_TO_QUEUE);
-    dict_write_cstring(out, KEY_URI, uri);
-    dict_write_uint8(out, KEY_TYPE, type);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_ADD_TO_QUEUE, type, KEY_URI, uri, 0, 0);
 }
 
 void message_send_set_volume(int volume) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_SET_VOLUME);
-    dict_write_uint8(out, KEY_VOLUME, volume);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_SET_VOLUME, NO_TYPE, 0, NULL, KEY_VOLUME, volume);
 }
 
 void message_send_set_output_exclusive(const char *output_id) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_SET_OUTPUT_EXCLUSIVE);
-    dict_write_cstring(out, KEY_OUTPUT_ID, output_id);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_SET_OUTPUT_EXCLUSIVE, NO_TYPE, KEY_OUTPUT_ID, output_id, 0, 0);
 }
 
 void message_send_toggle_output(const char *output_id) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_TOGGLE_OUTPUT);
-    dict_write_cstring(out, KEY_OUTPUT_ID, output_id);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_TOGGLE_OUTPUT, NO_TYPE, KEY_OUTPUT_ID, output_id, 0, 0);
 }
 
 void message_send_set_output_volume(const char *output_id, int volume) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_SET_OUTPUT_VOLUME);
-    dict_write_cstring(out, KEY_OUTPUT_ID, output_id);
-    dict_write_uint8(out, KEY_VOLUME, volume);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_SET_OUTPUT_VOLUME, NO_TYPE, KEY_OUTPUT_ID, output_id, KEY_VOLUME, volume);
 }
 
 void message_send_get_favorites(void) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_GET_FAVORITES);
-    app_message_outbox_send();
-  }
+  message_send_command(CMD_GET_FAVORITES);
 }
 
 void message_send_play_queue_item(int item_id) {
-  DictionaryIterator *out;
-  if (app_message_outbox_begin(&out) == APP_MSG_OK) {
-    dict_write_uint8(out, KEY_CMD, CMD_PLAY_QUEUE_ITEM);
-    dict_write_int32(out, KEY_QUEUE_ITEM_ID, item_id);
-    app_message_outbox_send();
-  }
+  send_queue_add(CMD_PLAY_QUEUE_ITEM, NO_TYPE, 0, NULL, KEY_QUEUE_ITEM_ID, item_id);
 }
 
 static void inbox_received_callback(DictionaryIterator *iterator, void *context) {
   Tuple *t;
-  
-  // Check for status response (e.g., play/pause confirmation)
-  t = dict_find(iterator, KEY_STATUS);
-  if (t && s_status_callback) {
-    s_status_callback(t->value->uint8);
-    return; // Status is standalone message
-  }
   
   // Check for player state update
   t = dict_find(iterator, KEY_PLAYER_STATE);
@@ -395,27 +448,20 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
   // Check for player auto-close timeout setting
   t = dict_find(iterator, KEY_PLAYER_AUTO_CLOSE_TIMEOUT);
   if (t) {
-    int timeout_seconds = t->value->int32;
-    APP_LOG(APP_LOG_LEVEL_INFO, "Received player auto-close timeout: %d seconds", timeout_seconds);
-    player_set_auto_close_timeout(timeout_seconds);
+    player_set_auto_close_timeout(t->value->int32);
   }
 
   // Check for app auto-close timeout setting
   t = dict_find(iterator, KEY_APP_AUTO_CLOSE_TIMEOUT);
   if (t) {
-    int timeout_seconds = t->value->int32;
-    APP_LOG(APP_LOG_LEVEL_INFO, "Received app auto-close timeout: %d seconds", timeout_seconds);
-    app_auto_close_set_timeout(timeout_seconds);
-    // Start the app auto-close timer immediately so the setting takes effect
-    // even if the main menu already appeared before the JS message arrived.
-    app_auto_close_start();
+    app_auto_close_set_timeout(t->value->int32);
   }
 
   // Check for vibration setting
   t = dict_find(iterator, KEY_VIBRATION);
-  if (t) {
+  if (t && t->value->uint8 != s_vibration_level) {
     s_vibration_level = t->value->uint8;
-    APP_LOG(APP_LOG_LEVEL_INFO, "Received vibration setting: %d", s_vibration_level);
+    persist_write_int(PERSIST_KEY_VIBRATION, s_vibration_level);
   }
 }
 
@@ -423,12 +469,32 @@ static void inbox_dropped_callback(AppMessageResult reason, void *context) {
   APP_LOG(APP_LOG_LEVEL_ERROR, "Message dropped: %d", (int)reason);
 }
 
+// Commands that must not run twice. After a timeout the phone may already have
+// handled the message, so these are dropped instead of resent.
+static bool command_is_repeatable(uint8_t cmd) {
+  return cmd != CMD_PLAY_PAUSE && cmd != CMD_NEXT && cmd != CMD_PREVIOUS &&
+         cmd != CMD_TOGGLE_OUTPUT && cmd != CMD_ADD_TO_QUEUE;
+}
+
 static void outbox_failed_callback(DictionaryIterator *iterator, AppMessageResult reason, void *context) {
   APP_LOG(APP_LOG_LEVEL_ERROR, "Outbox send failed: %d", (int)reason);
+  if (!s_send_in_flight) return;
+  s_send_in_flight = false;
+  bool may_have_arrived = (reason == APP_MSG_SEND_TIMEOUT);
+  if (++s_send_attempts >= SEND_MAX_ATTEMPTS ||
+      (may_have_arrived && !command_is_repeatable(s_send_queue[0].cmd))) {
+    send_queue_remove(0);
+  }
+  if (!s_send_timer) {
+    s_send_timer = app_timer_register(SEND_RETRY_MS, send_timer_callback, NULL);
+  }
 }
 
 static void outbox_sent_callback(DictionaryIterator *iterator, void *context) {
-  APP_LOG(APP_LOG_LEVEL_DEBUG, "Outbox send success");
+  if (!s_send_in_flight) return;
+  s_send_in_flight = false;
+  send_queue_remove(0);
+  send_queue_pump();
 }
 
 void message_vibrate_light(void) {
@@ -461,6 +527,12 @@ void message_get_cached_player_state(PlayerState *state, char *track, char *arti
   if (artist) strncpy(artist, s_cached_artist, MAX_STRING_LENGTH-1);
   if (album) strncpy(album, s_cached_album, MAX_STRING_LENGTH-1);
   if (volume) *volume = s_cached_volume;
+}
+
+void message_replay_player_state(void) {
+  if (s_have_cached_player && s_player_callback) {
+    s_player_callback(s_cached_state, s_cached_track, s_cached_artist, s_cached_album, s_cached_volume);
+  }
 }
 
 const char *message_get_cached_track(void)  { return s_cached_track; }

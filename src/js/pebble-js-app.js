@@ -65,7 +65,8 @@ var Commands = {
   PLAY: 14,
   PAUSE: 15,
   GET_QUEUE: 16,
-  PLAY_QUEUE_ITEM: 17
+  PLAY_QUEUE_ITEM: 17,
+  STOP_UPDATES: 18
 };
 
 // Content types
@@ -77,11 +78,57 @@ var ContentTypes = {
 
 var ContentTypeNames = ["playlist", "artist", "album"];
 
-function sendToPebble(dict) {
-  Pebble.sendAppMessage(dict, 
-    function() { console.log('Message sent successfully'); },
-    function(e) { console.log('Message failed: ' + JSON.stringify(e)); }
-  );
+// Outgoing messages, sent one at a time and retried on failure. Player state is
+// only sent when it changes, so a lost message would leave the watch out of date.
+var outbox = [];
+var outboxBusy = false;
+var SEND_MAX_ATTEMPTS = 3;
+
+// options.kind: replaces a waiting message of the same kind
+// options.onFail: called if the message could not be delivered
+function sendToPebble(dict, options) {
+  options = options || {};
+  if (options.kind) {
+    outbox = outbox.filter(function(m, i) {
+      return (i === 0 && outboxBusy) || m.kind !== options.kind;
+    });
+  }
+  outbox.push({ dict: dict, kind: options.kind, onFail: options.onFail, attempts: 0 });
+  sendNext();
+}
+
+function sendNext() {
+  if (outboxBusy || outbox.length === 0) return;
+  outboxBusy = true;
+  var message = outbox[0];
+  message.attempts++;
+
+  var settled = false;
+  function settle(ok) {
+    if (settled) return;
+    settled = true;
+    clearTimeout(watchdog);
+    if (ok || message.attempts >= SEND_MAX_ATTEMPTS) {
+      outbox.shift();
+      outboxBusy = false;
+      if (!ok) {
+        console.log('Message to watch failed');
+        if (message.onFail) message.onFail();
+      }
+      sendNext();
+    } else {
+      setTimeout(function() {
+        outboxBusy = false;
+        sendNext();
+      }, 500);
+    }
+  }
+  // In case the phone app never reports a result
+  var watchdog = setTimeout(function() { settle(false); }, 15000);
+
+  Pebble.sendAppMessage(message.dict,
+    function() { settle(true); },
+    function() { settle(false); });
 }
 
 function httpGet(url, callback) {
@@ -120,34 +167,218 @@ function httpPost(url, callback) {
   xhr.send(null);
 }
 
-// API Handlers
-function getPlayerState() {
+// Player state updates
+//
+// While the watch is showing player state, listen for change events on OwnTone's
+// websocket, and message the watch only when something it displays has changed.
+// Polling OwnTone is the fallback when the websocket is not available.
+var POLL_CONNECTED_MS = 60000;  // websocket open: only guards against a dead socket
+var POLL_PLAYING_MS = 5000;
+var POLL_IDLE_MS = 15000;
+var RECONNECT_MS = 30000;
+var EVENT_DEBOUNCE_MS = 200;    // OwnTone sends several events per track change
+var VOLUME_SETTLE_MS = 1500;
+
+var updatesActive = false;
+var socket = null;
+var socketOpen = false;
+var lastConnectAttempt = 0;
+var pollTimer = null;
+var eventTimer = null;
+
+var lastState = null;           // last state read from OwnTone
+var lastSent = null;            // JSON of the last state sent to the watch
+var refreshBusy = false;
+var refreshAgain = false;
+var refreshForce = false;
+
+// Output updates run while the watch is on an outputs screen: from GET_OUTPUTS
+// until it asks for player state or stops updates.
+var outputsActive = false;
+var lastOutputsSent = null;     // JSON of the last outputs sent to the watch
+var outputHoldUntil = 0;
+var outputTimer = null;
+
+var volumeTarget = 0;           // last volume requested from the watch
+var volumeHoldUntil = 0;
+var volumeTimer = null;
+var volumeBusy = false;
+var volumePending = false;
+
+function startUpdates() {
+  updatesActive = true;
+  connectSocket();
+  refreshState(true);
+  schedulePoll();
+}
+
+function stopUpdates() {
+  updatesActive = false;
+  outputsActive = false;
+  clearTimeout(pollTimer);
+  clearTimeout(eventTimer);
+  eventTimer = null;
+  closeSocket();
+  lastConnectAttempt = 0; // reconnect right away when updates resume
+}
+
+function isPlaying(state) {
+  return !!state && state[MessageKeys.PLAYER_STATE] === 1;
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (!updatesActive) return;
+  var delay = socketOpen ? POLL_CONNECTED_MS : (isPlaying(lastState) ? POLL_PLAYING_MS : POLL_IDLE_MS);
+  pollTimer = setTimeout(function() {
+    connectSocket();
+    refreshAll();
+    schedulePoll();
+  }, delay);
+}
+
+function closeSocket() {
+  var old = socket;
+  socket = null;
+  socketOpen = false;
+  if (old) {
+    try { old.close(); } catch (e) {}
+  }
+}
+
+function connectSocket() {
+  if (socket || typeof WebSocket === 'undefined') return;
+  var now = Date.now();
+  if (now - lastConnectAttempt < RECONNECT_MS) return;
+  lastConnectAttempt = now;
+
+  httpGet(Config.OWNTONE_BASE + '/api/config', function(status, response) {
+    if (status !== 200 || !updatesActive || socket) return;
+    try {
+      var port = JSON.parse(response).websocket_port;
+      if (!port) return; // websocket disabled on the server
+      openSocket(Config.OWNTONE_BASE.replace(/^http/, 'ws').replace(/:\d+$/, '') + ':' + port + '/');
+    } catch (e) {
+      console.log('Websocket unavailable: ' + e);
+    }
+  });
+}
+
+function openSocket(url) {
+  var ws = new WebSocket(url, 'notify');
+  socket = ws;
+  ws.onopen = function() {
+    if (ws !== socket) return;
+    console.log('Websocket connected');
+    socketOpen = true;
+    ws.send(JSON.stringify({ notify: ['player', 'volume', 'queue', 'outputs'] }));
+    refreshAll(); // catch anything missed while connecting
+    schedulePoll();
+  };
+  ws.onmessage = function() {
+    if (ws !== socket || eventTimer) return;
+    eventTimer = setTimeout(function() {
+      eventTimer = null;
+      refreshAll();
+    }, EVENT_DEBOUNCE_MS);
+  };
+  ws.onclose = ws.onerror = function() {
+    if (ws !== socket) return;
+    console.log('Websocket closed, polling instead');
+    closeSocket();
+    schedulePoll();
+  };
+}
+
+function refreshAll() {
+  refreshState(false);
+  if (outputsActive) getOutputs(false);
+}
+
+// Read the state from OwnTone and send it to the watch if it changed.
+// force: send it even if unchanged, to correct what the watch is showing.
+function refreshState(force) {
+  if (force) refreshForce = true;
+  if (refreshBusy) {
+    refreshAgain = true;
+    return;
+  }
+  refreshBusy = true;
+  fetchState(function(state) {
+    refreshBusy = false;
+    if (state) {
+      var playingChanged = isPlaying(state) !== isPlaying(lastState);
+      lastState = state;
+      if (playingChanged) schedulePoll(); // the fallback interval depends on it
+    }
+    // If OwnTone can't be reached, a forced refresh repeats the last known state
+    if (lastState && (state || refreshForce)) sendState(lastState, refreshForce);
+    refreshForce = false;
+    if (refreshAgain) {
+      refreshAgain = false;
+      refreshState(false);
+    }
+  });
+}
+
+// JSON of a state with its volume replaced, to compare everything else.
+function stateKey(state, volume) {
+  var copy = JSON.parse(JSON.stringify(state));
+  copy[MessageKeys.PLAYER_VOLUME] = volume;
+  return JSON.stringify(copy);
+}
+
+function sendState(state, force) {
+  if (Date.now() < volumeHoldUntil) {
+    // The watch is changing the volume and already shows the new value
+    if (!force && lastSent && stateKey(state, 0) === stateKey(JSON.parse(lastSent), 0)) return;
+    state[MessageKeys.PLAYER_VOLUME] = volumeTarget;
+  }
+  var json = JSON.stringify(state);
+  if (!force && json === lastSent) return;
+  lastSent = json;
+  sendToPebble(state, {
+    kind: 'state',
+    onFail: function() { lastSent = null; } // send again at the next refresh
+  });
+}
+
+function fetchState(callback) {
   httpGet(Config.OWNTONE_BASE + '/api/player', function(status, response) {
+    var state = null;
     if (status === 200) {
       try {
         var data = JSON.parse(response);
-        var dict = {};
-        
-        // Map player state
-        var state = 0; // stopped
-        if (data.state === 'play') state = 1;
-        else if (data.state === 'pause') state = 2;
-        
-        dict[MessageKeys.PLAYER_STATE] = state;
-        dict[MessageKeys.PLAYER_VOLUME] = data.volume || 50;
-        
-        // Get current track info
-        getCurrentTrack(function(trackDict) {
-          for (var key in trackDict) {
-            dict[key] = trackDict[key];
-          }
-          sendToPebble(dict);
-        });
+        state = {};
+        state[MessageKeys.PLAYER_STATE] = data.state === 'play' ? 1 : (data.state === 'pause' ? 2 : 0);
+        state[MessageKeys.PLAYER_VOLUME] = typeof data.volume === 'number' ? data.volume : 50;
       } catch (e) {
+        state = null;
         console.log('Error parsing player state: ' + e);
       }
     }
+    if (!state) {
+      callback(null);
+      return;
+    }
+    getCurrentTrack(function(trackDict) {
+      for (var key in trackDict) {
+        state[key] = trackDict[key];
+      }
+      callback(state);
+    });
   });
+}
+
+// Follow up on a playback command. The delay lets OwnTone act on it first.
+function afterCommand(name, status, delay, force) {
+  if (status === 200 || status === 204) {
+    setTimeout(function() { refreshState(force); }, delay);
+  } else {
+    // The watch already shows the expected result, so correct it
+    console.log(name + ' failed: ' + status);
+    refreshState(true);
+  }
 }
 
 function getCurrentTrack(callback) {
@@ -191,61 +422,57 @@ function getCurrentTrack(callback) {
 }
 
 function play() {
-  httpPut(Config.OWNTONE_BASE + '/api/player/play', function(status, response) {
-    console.log('Play: ' + status);
-    if (status === 200 || status === 204) {
-      // Delay to allow server to transition to playing state
-      setTimeout(getPlayerState, 200);
-    }
+  httpPut(Config.OWNTONE_BASE + '/api/player/play', function(status) {
+    afterCommand('Play', status, 200, false);
   });
 }
 
 function pause() {
-  httpPut(Config.OWNTONE_BASE + '/api/player/pause', function(status, response) {
-    console.log('Pause: ' + status);
-    if (status === 200 || status === 204) {
-      // Delay to allow server to transition to paused state
-      setTimeout(getPlayerState, 200);
-    }
+  httpPut(Config.OWNTONE_BASE + '/api/player/pause', function(status) {
+    afterCommand('Pause', status, 200, true);
   });
 }
 
 function playPause() {
-  httpPut(Config.OWNTONE_BASE + '/api/player/toggle', function(status, response) {
-    console.log('OwnTone Remote: Play/Pause: ' + status);
-    if (status === 200 || status === 204) {
-      // Notify watch that toggle succeeded, then sync state after delay
-      var dict = {};
-      dict[MessageKeys.STATUS] = 1; // Success
-      sendToPebble(dict);
-      setTimeout(getPlayerState, 200);
-    }
+  httpPut(Config.OWNTONE_BASE + '/api/player/toggle', function(status) {
+    afterCommand('Play/Pause', status, 200, true);
   });
 }
 
 function next() {
-  httpPut(Config.OWNTONE_BASE + '/api/player/next', function(status, response) {
-    console.log('Next: ' + status);
-    if (status === 200 || status === 204) {
-      // Longer delay to allow server to load and start playing next track
-      setTimeout(getPlayerState, 500);
-    }
+  httpPut(Config.OWNTONE_BASE + '/api/player/next', function(status) {
+    afterCommand('Next', status, 500, false);
   });
 }
 
 function previous() {
-  httpPut(Config.OWNTONE_BASE + '/api/player/previous', function(status, response) {
-    console.log('Previous: ' + status);
-    if (status === 200 || status === 204) {
-      // Longer delay to allow server to load and start playing previous track
-      setTimeout(getPlayerState, 500);
-    }
+  httpPut(Config.OWNTONE_BASE + '/api/player/previous', function(status) {
+    afterCommand('Previous', status, 500, false);
   });
 }
 
+// One request at a time, always ending on the latest value.
 function setVolume(volume) {
-  httpPut(Config.OWNTONE_BASE + '/api/player/volume?volume=' + volume, function(status, response) {
-    console.log('Set volume to ' + volume + ': ' + status);
+  volumeTarget = volume;
+  volumeHoldUntil = Date.now() + VOLUME_SETTLE_MS;
+  clearTimeout(volumeTimer);
+  volumeTimer = setTimeout(function() { refreshState(false); }, VOLUME_SETTLE_MS + 100);
+  volumePending = true;
+  sendVolume();
+}
+
+function sendVolume() {
+  if (volumeBusy || !volumePending) return;
+  volumeBusy = true;
+  volumePending = false;
+  httpPut(Config.OWNTONE_BASE + '/api/player/volume?volume=' + volumeTarget, function(status) {
+    volumeBusy = false;
+    if (status !== 200 && status !== 204) {
+      console.log('Set volume failed: ' + status);
+      volumeHoldUntil = 0;
+      refreshState(true);
+    }
+    sendVolume();
   });
 }
 
@@ -355,15 +582,12 @@ function addToQueue(uri, type) {
             '&clear=true&playback=start&shuffle=' + shuffle;
   
   httpPost(url, function(status, response) {
-    console.log('Add to queue: ' + status);
-    if (status === 200 || status === 204) {
-      // Longer delay to allow server to load and start playing queued items
-      setTimeout(getPlayerState, 500);
-    }
+    afterCommand('Add to queue', status, 500, false);
   });
 }
 
-function getOutputs() {
+// force: send the outputs even if unchanged.
+function getOutputs(force) {
   httpGet(Config.OWNTONE_BASE + '/api/outputs', function(status, response) {
     if (status === 200) {
       try {
@@ -380,7 +604,14 @@ function getOutputs() {
           dict[MessageKeys.OUTPUT_ENABLED_BASE + i] = outputs[i].selected ? 1 : 0;
         }
         
-        sendToPebble(dict);
+        var json = JSON.stringify(dict);
+        // Unforced updates wait while the watch is changing an output's volume
+        if (!force && (json === lastOutputsSent || Date.now() < outputHoldUntil)) return;
+        lastOutputsSent = json;
+        sendToPebble(dict, {
+          kind: 'outputs',
+          onFail: function() { lastOutputsSent = null; }
+        });
       } catch (e) {
         console.log('Error parsing outputs: ' + e);
       }
@@ -398,7 +629,7 @@ function setOutputExclusive(outputId) {
   xhr.onload = function() {
     console.log('OwnTone Remote: Set exclusive output response: ' + xhr.status);
     // Refresh outputs list after switching
-    setTimeout(getOutputs, 500);
+    setTimeout(function() { getOutputs(true); }, 500);
   };
   xhr.onerror = function() {
     console.log('OwnTone Remote: Error setting exclusive output');
@@ -428,7 +659,7 @@ function toggleOutput(outputId) {
         xhr.setRequestHeader('Content-Type', 'application/json');
         xhr.onload = function() {
           console.log('OwnTone Remote: Toggle output response: ' + xhr.status);
-          getOutputs();
+          getOutputs(true);
         };
         xhr.send(updateData);
       } catch (e) {
@@ -440,6 +671,12 @@ function toggleOutput(outputId) {
 
 function setOutputVolume(outputId, volume) {
   console.log('OwnTone Remote: Setting output ' + outputId + ' volume to ' + volume);
+  outputHoldUntil = Date.now() + VOLUME_SETTLE_MS;
+  lastOutputsSent = null; // always confirm the result to the watch afterwards
+  clearTimeout(outputTimer);
+  outputTimer = setTimeout(function() {
+    if (outputsActive) getOutputs(false);
+  }, VOLUME_SETTLE_MS + 100);
   var data = JSON.stringify({ volume: volume });
   var xhr = new XMLHttpRequest();
   xhr.open('PUT', Config.OWNTONE_BASE + '/api/outputs/' + outputId, true);
@@ -588,70 +825,34 @@ function playQueueItem(itemId) {
   xhr.open('PUT', Config.OWNTONE_BASE + '/api/player/play?item_id=' + itemId, true);
   xhr.onload = function() {
     if (xhr.readyState === 4) {
-      console.log('Play queue item ' + itemId + ': ' + xhr.status);
-      if (xhr.status === 200 || xhr.status === 204) {
-        // Longer delay to allow server to load and start playing queue item
-        setTimeout(getPlayerState, 500);
-      }
+      afterCommand('Play queue item', xhr.status, 500, true);
     }
   };
   xhr.send(null);
 }
 
-function sendPlayerAutoCloseTimeout(timeoutSeconds) {
-  var dict = {};
-  dict[MessageKeys.PLAYER_AUTO_CLOSE_TIMEOUT] = timeoutSeconds;
-  sendToPebble(dict);
-  console.log('Sent player auto-close timeout: ' + timeoutSeconds + 's');
+function storedInt(key, defaultValue) {
+  var value = parseInt(localStorage.getItem(key), 10);
+  return isNaN(value) ? defaultValue : value;
 }
 
-function sendAppAutoCloseTimeout(timeoutSeconds) {
+// Send all watch settings in one message. Defaults match config.html.
+function sendSettings() {
   var dict = {};
-  dict[MessageKeys.APP_AUTO_CLOSE_TIMEOUT] = timeoutSeconds;
-  sendToPebble(dict);
-  console.log('Sent app auto-close timeout: ' + timeoutSeconds + 's');
-}
-
-function sendVibrationSetting(vib) {
-  var dict = {};
-  dict[MessageKeys.VIBRATION] = vib;
-  sendToPebble(dict);
-  console.log('Sent vibration setting: ' + vib);
+  dict[MessageKeys.PLAYER_AUTO_CLOSE_TIMEOUT] = storedInt('owntone_player_auto_close_timeout', 30);
+  dict[MessageKeys.APP_AUTO_CLOSE_TIMEOUT] = storedInt('owntone_app_auto_close_timeout', 300);
+  dict[MessageKeys.VIBRATION] = storedInt('owntone_vibration', 1);
+  sendToPebble(dict, { kind: 'settings' });
 }
 
 // Pebble event handlers
 Pebble.addEventListener('ready', function(e) {
-  console.log('OwnTone Remote JS ready');
-  console.log('Server: ' + Config.OWNTONE_BASE);
-  
-  // Send player auto-close timeout after a delay to ensure watch is ready.
-  // Use 2 seconds to be reliable on Aplite which no longer has a splash screen
-  // acting as a warmup buffer.
-  setTimeout(function() {
-    var timeout = localStorage.getItem('owntone_player_auto_close_timeout');
-    if (timeout !== null) {
-      sendPlayerAutoCloseTimeout(parseInt(timeout));
-    } else {
-      // Send default on first launch (matches default in config.html)
-      sendPlayerAutoCloseTimeout(30);
-    }
-
-    var appTimeout = localStorage.getItem('owntone_app_auto_close_timeout');
-    if (appTimeout !== null) {
-      sendAppAutoCloseTimeout(parseInt(appTimeout));
-    } else {
-      // Default to 5 minutes (300s) on first launch
-      sendAppAutoCloseTimeout(300);
-    }
-  }, 2000);
+  console.log('OwnTone Remote JS ready, server: ' + Config.OWNTONE_BASE);
+  // The app always opens on the player, and its first request may have been
+  // sent before this script was running.
+  startUpdates();
+  sendSettings();
 });
-
-  // Also send vibration setting on ready (default to 1 = lighter)
-  setTimeout(function() {
-    var vib = localStorage.getItem('owntone_vibration');
-    if (vib !== null) sendVibrationSetting(parseInt(vib));
-    else sendVibrationSetting(1);
-  }, 2200);
 
 Pebble.addEventListener('appmessage', function(e) {
   var payload = e.payload;
@@ -660,16 +861,21 @@ Pebble.addEventListener('appmessage', function(e) {
     return;
   }
   
-  // PebbleKit JS converts numeric keys to their string names from appinfo.json
-  var cmd = payload.CMD || payload[MessageKeys.CMD];
+  // PebbleKit JS converts numeric keys to their string names from appinfo.json.
+  // Compare with undefined: 0 is a valid volume and content type.
+  function arg(name) {
+    return payload[name] !== undefined ? payload[name] : payload[MessageKeys[name]];
+  }
+  var cmd = arg('CMD');
   
   switch (cmd) {
     case Commands.GET_PLAYER_STATE:
-      // Send immediate small status to indicate connectivity, then fetch full state
-      var statusDict = {};
-      statusDict[MessageKeys.STATUS] = 1;
-      sendToPebble(statusDict);
-      getPlayerState();
+      outputsActive = false;
+      startUpdates();
+      break;
+      
+    case Commands.STOP_UPDATES:
+      stopUpdates();
       break;
       
     case Commands.PLAY_PAUSE:
@@ -693,35 +899,36 @@ Pebble.addEventListener('appmessage', function(e) {
       break;
       
     case Commands.SET_VOLUME:
-      setVolume(payload.VOLUME || payload[MessageKeys.VOLUME]);
+      setVolume(arg('VOLUME'));
       break;
       
     case Commands.SEARCH:
-      search(payload.TYPE || payload[MessageKeys.TYPE], payload.QUERY || payload[MessageKeys.QUERY]);
+      search(arg('TYPE'), arg('QUERY'));
       break;
       
     case Commands.RANDOM:
-      random(payload.TYPE || payload[MessageKeys.TYPE]);
+      random(arg('TYPE'));
       break;
       
     case Commands.ADD_TO_QUEUE:
-      addToQueue(payload.URI || payload[MessageKeys.URI], payload.TYPE || payload[MessageKeys.TYPE]);
+      addToQueue(arg('URI'), arg('TYPE'));
       break;
       
     case Commands.GET_OUTPUTS:
-      getOutputs();
+      outputsActive = true;
+      getOutputs(true);
       break;
       
     case Commands.SET_OUTPUT_EXCLUSIVE:
-      setOutputExclusive(payload.OUTPUT_ID || payload[MessageKeys.OUTPUT_ID]);
+      setOutputExclusive(arg('OUTPUT_ID'));
       break;
       
     case Commands.TOGGLE_OUTPUT:
-      toggleOutput(payload.OUTPUT_ID || payload[MessageKeys.OUTPUT_ID]);
+      toggleOutput(arg('OUTPUT_ID'));
       break;
       
     case Commands.SET_OUTPUT_VOLUME:
-      setOutputVolume(payload.OUTPUT_ID || payload[MessageKeys.OUTPUT_ID], payload.VOLUME || payload[MessageKeys.VOLUME]);
+      setOutputVolume(arg('OUTPUT_ID'), arg('VOLUME'));
       break;
       
     case Commands.GET_FAVORITES:
@@ -733,7 +940,7 @@ Pebble.addEventListener('appmessage', function(e) {
       break;
       
     case Commands.PLAY_QUEUE_ITEM:
-      playQueueItem(payload.QUEUE_ITEM_ID || payload[MessageKeys.QUEUE_ITEM_ID]);
+      playQueueItem(arg('QUEUE_ITEM_ID'));
       break;
   }
 });
@@ -780,19 +987,15 @@ Pebble.addEventListener('webviewclosed', function(e) {
       }
       
       if (settings.playerAutoCloseTimeout !== undefined) {
-        localStorage.setItem('owntone_player_auto_close_timeout', settings.playerAutoCloseTimeout.toString());
-        sendPlayerAutoCloseTimeout(settings.playerAutoCloseTimeout);
+        localStorage.setItem('owntone_player_auto_close_timeout', String(settings.playerAutoCloseTimeout));
       }
-
       if (settings.appAutoCloseTimeout !== undefined) {
-        localStorage.setItem('owntone_app_auto_close_timeout', settings.appAutoCloseTimeout.toString());
-        sendAppAutoCloseTimeout(settings.appAutoCloseTimeout);
+        localStorage.setItem('owntone_app_auto_close_timeout', String(settings.appAutoCloseTimeout));
       }
-
       if (settings.vibration !== undefined) {
         localStorage.setItem('owntone_vibration', String(settings.vibration));
-        sendVibrationSetting(settings.vibration);
       }
+      sendSettings();
     } catch (err) {
       console.log('Error parsing config response: ' + err);
     }

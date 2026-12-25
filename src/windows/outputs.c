@@ -18,6 +18,9 @@ static int s_output_count = 0;
 static void output_volume_window_push(const char *name, const char *id,
                                        int volume);
 
+// Show the latest volume if the volume window is open for one of these outputs.
+static void output_volume_window_refresh(void);
+
 static void cleanup_outputs(void) {
   for (int i = 0; i < MAX_OUTPUTS; i++) {
     if (s_names[i]) { free(s_names[i]); s_names[i] = NULL; }
@@ -45,6 +48,7 @@ static void outputs_data_handler(int count, char *names[], char *ids[],
     s_enabled[i] = enabled[i];
   }
   list_window_reload();
+  output_volume_window_refresh();
 }
 
 // ── ListWindowConfig callbacks ───────────────────────────────────────────────
@@ -71,7 +75,6 @@ static void outputs_draw_row(GContext *ctx, const Layer *cell_layer,
 
 static void outputs_on_select(MenuIndex *cell_index, void *_ctx) {
   (void)_ctx;
-  app_auto_close_reset();
   if (s_output_count > 0 && cell_index->row < s_output_count &&
       s_ids[cell_index->row]) {
     if (!s_enabled[cell_index->row]) {
@@ -86,7 +89,6 @@ static void outputs_on_select(MenuIndex *cell_index, void *_ctx) {
 
 static void outputs_on_select_long(MenuIndex *cell_index, void *_ctx) {
   (void)_ctx;
-  app_auto_close_reset();
   if (s_output_count > 0 && cell_index->row < s_output_count &&
       s_ids[cell_index->row]) {
     bool was_enabled = s_enabled[cell_index->row];
@@ -98,12 +100,6 @@ static void outputs_on_select_long(MenuIndex *cell_index, void *_ctx) {
                                  s_volumes[cell_index->row]);
     }
   }
-}
-
-static void outputs_on_selection_changed(MenuIndex new_idx, MenuIndex old_idx,
-                                          void *_ctx) {
-  (void)new_idx; (void)old_idx; (void)_ctx;
-  app_auto_close_reset();
 }
 
 static void outputs_on_appear(void *_ctx) {
@@ -126,7 +122,6 @@ void outputs_window_push(void) {
     .draw_row             = outputs_draw_row,
     .on_select            = outputs_on_select,
     .on_select_long       = outputs_on_select_long,
-    .on_selection_changed = outputs_on_selection_changed,
     .on_appear            = outputs_on_appear,
     .on_unload            = outputs_on_unload,
   });
@@ -141,7 +136,6 @@ static GBitmap *s_icon_vol_up;
 static GBitmap *s_icon_vol_down;
 static GBitmap *s_icon_play;
 static GBitmap *s_icon_pause;
-static AppTimer *s_state_request_timer = NULL;
 static char s_current_output_id[MAX_STRING_LENGTH];
 static char s_current_output_name[MAX_STRING_LENGTH];
 static int s_current_output_volume;
@@ -151,6 +145,19 @@ static void update_volume_display(void) {
   static char volume_text[16];
   snprintf(volume_text, sizeof(volume_text), "%d%%", s_current_output_volume);
   text_layer_set_text(s_volume_layer, volume_text);
+}
+
+static void output_volume_window_refresh(void) {
+  if (!s_volume_window) return;
+  for (int i = 0; i < s_output_count && i < MAX_OUTPUTS; i++) {
+    if (s_ids[i] && strcmp(s_ids[i], s_current_output_id) == 0) {
+      if (s_current_output_volume != s_volumes[i]) {
+        s_current_output_volume = s_volumes[i];
+        update_volume_display();
+      }
+      return;
+    }
+  }
 }
 
 static void update_output_play_pause_icon(void) {
@@ -170,19 +177,6 @@ static void output_volume_player_state_handler(PlayerState state, const char *tr
     s_output_player_state = state;
   }
   update_output_play_pause_icon();
-}
-
-static void output_volume_status_handler(int status) {
-  // Status response from play/pause command - icon already toggled optimistically
-  if (status != 1) {
-    // Failed - revert the icon
-    if (s_output_player_state == PLAYER_STATE_PLAYING) {
-      s_output_player_state = PLAYER_STATE_PAUSED;
-    } else {
-      s_output_player_state = PLAYER_STATE_PLAYING;
-    }
-    update_output_play_pause_icon();
-  }
 }
 
 static void volume_up_click(ClickRecognizerRef recognizer, void *context) {
@@ -206,6 +200,7 @@ static void volume_select_click(ClickRecognizerRef recognizer, void *context) {
   // Toggle playback - update icon immediately for responsive UI
   if (s_output_player_state == PLAYER_STATE_PLAYING) {
     s_output_player_state = PLAYER_STATE_PAUSED;
+    player_clear_transient_playing_state();
   } else {
     s_output_player_state = PLAYER_STATE_PLAYING;
     player_set_transient_playing_state();
@@ -269,13 +264,7 @@ static void volume_window_load(Window *window) {
 }
 
 static void volume_window_unload(Window *window) {
-  if (s_state_request_timer) {
-    app_timer_cancel(s_state_request_timer);
-    s_state_request_timer = NULL;
-  }
-  
-  message_set_player_callback(NULL);
-  message_set_status_callback(NULL);
+  message_clear_player_callback(output_volume_player_state_handler);
   text_layer_destroy(s_name_layer);
   text_layer_destroy(s_volume_layer);
   action_bar_layer_destroy(s_volume_action_bar);
@@ -287,11 +276,6 @@ static void volume_window_unload(Window *window) {
   // Destroy the window itself
   window_destroy(window);
   s_volume_window = NULL;
-}
-
-static void request_player_state_timer_callback(void *data) {
-  s_state_request_timer = NULL;
-  message_send_command(CMD_GET_PLAYER_STATE);
 }
 
 static void volume_window_appear(Window *window) {
@@ -310,13 +294,9 @@ static void volume_window_appear(Window *window) {
 
   // Register callbacks and get current state when window becomes visible
   message_set_player_callback(output_volume_player_state_handler);
-  message_set_status_callback(output_volume_status_handler);
-
-  // Delay the player state request to avoid outbox collision with SET_OUTPUT_EXCLUSIVE
-  if (s_state_request_timer) {
-    app_timer_cancel(s_state_request_timer);
-  }
-  s_state_request_timer = app_timer_register(200, request_player_state_timer_callback, NULL);
+  message_send_command(CMD_GET_PLAYER_STATE);
+  // Must follow GET_PLAYER_STATE, which ends output updates on the phone
+  message_send_command(CMD_GET_OUTPUTS);
 }
 
 static void volume_window_disappear(Window *window) {

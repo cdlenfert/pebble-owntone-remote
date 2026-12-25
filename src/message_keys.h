@@ -19,7 +19,8 @@ typedef enum {
   CMD_PLAY = 14,
   CMD_PAUSE = 15,
   CMD_GET_QUEUE = 16,
-  CMD_PLAY_QUEUE_ITEM = 17
+  CMD_PLAY_QUEUE_ITEM = 17,
+  CMD_STOP_UPDATES = 18  // Phone stops pushing player state (GET_PLAYER_STATE restarts it)
 } CommandType;
 
 // Content types for search/random
@@ -80,6 +81,18 @@ typedef enum {
   VIBRATION_STRONG  = 2,
   VIBRATION_OFF     = 3
 } VibrationSetting;
+
+// Persistent storage keys for settings. Saved on the watch so they apply at
+// launch without waiting for (or depending on) the phone.
+typedef enum {
+  PERSIST_KEY_PLAYER_AUTO_CLOSE = 1,
+  PERSIST_KEY_APP_AUTO_CLOSE = 2,
+  PERSIST_KEY_VIBRATION = 3
+} PersistKey;
+
+// Defaults, matching config.html
+#define DEFAULT_PLAYER_AUTO_CLOSE_S 30
+#define DEFAULT_APP_AUTO_CLOSE_S    300
 
 // Player states
 typedef enum {

@@ -4,6 +4,7 @@
 #include "player.h"
 #include "../message_keys.h"
 #include "../messaging.h"
+#include "../app_auto_close.h"
 
 static Window *s_window;
 static MenuLayer *s_menu_layer;
@@ -91,19 +92,23 @@ static void menu_select(MenuLayer *menu_layer, MenuIndex *cell_index, void *data
 }
 
 static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
+  app_auto_close_reset();
   MenuIndex index = menu_layer_get_selected_index(s_menu_layer);
   menu_select(s_menu_layer, &index, NULL);
 }
 
 static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
+  app_auto_close_reset();
   menu_layer_set_selected_next(s_menu_layer, true, MenuRowAlignCenter, true);
 }
 
 static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
+  app_auto_close_reset();
   menu_layer_set_selected_next(s_menu_layer, false, MenuRowAlignCenter, true);
 }
 
 static void back_handler(ClickRecognizerRef recognizer, void *context) {
+  app_auto_close_reset();
   if (!s_showing_categories) {
     // Go back to categories
     s_showing_categories = true;

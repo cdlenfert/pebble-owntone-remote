@@ -1,5 +1,6 @@
 #include <pebble.h>
 #include "list_window.h"
+#include "../app_auto_close.h"
 
 // Magic value stored in ListWindowState to verify a Window is a list window
 // before dereferencing its user-data pointer.
@@ -40,7 +41,7 @@ static void priv_make_menu_layer(Window *window) {
     .draw_row           = priv_draw_row,
     .select_click       = priv_select,
     .select_long_click  = s->config.on_select_long      ? priv_select_long        : NULL,
-    .selection_changed  = s->config.on_selection_changed ? priv_selection_changed : NULL,
+    .selection_changed  = priv_selection_changed,
   });
   menu_layer_set_click_config_onto_window(s->menu_layer, window);
   layer_add_child(root, menu_layer_get_layer(s->menu_layer));
@@ -64,12 +65,14 @@ static void priv_draw_row(GContext *ctx, const Layer *cell_layer,
 static void priv_select(MenuLayer *ml, MenuIndex *cell_index, void *data) {
   (void)ml;
   ListWindowState *s = (ListWindowState *)data;
+  app_auto_close_reset();
   if (s->config.on_select) s->config.on_select(cell_index, s->config.context);
 }
 
 static void priv_select_long(MenuLayer *ml, MenuIndex *cell_index, void *data) {
   (void)ml;
   ListWindowState *s = (ListWindowState *)data;
+  app_auto_close_reset();
   if (s->config.on_select_long)
     s->config.on_select_long(cell_index, s->config.context);
 }
@@ -78,6 +81,7 @@ static void priv_selection_changed(MenuLayer *ml, MenuIndex new_idx,
                                     MenuIndex old_idx, void *data) {
   (void)ml;
   ListWindowState *s = (ListWindowState *)data;
+  app_auto_close_reset();
   if (s->config.on_selection_changed)
     s->config.on_selection_changed(new_idx, old_idx, s->config.context);
 }
