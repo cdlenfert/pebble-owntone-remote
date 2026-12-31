@@ -3,8 +3,8 @@
   "shortName": "OwnTone",
   "longName": "OwnTone Remote",
   "companyName": "Personal",
-  "versionCode": 19,
-  "versionLabel": "1.18",
+  "versionCode": 20,
+  "versionLabel": "1.19",
   "sdkVersion": "3",
   "watchapp": {
     "watchface": false

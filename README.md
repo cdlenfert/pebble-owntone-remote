@@ -125,6 +125,16 @@ This provides fast access to the player from anywhere in the app.
 5. Volume screen: UP/DOWN to adjust, SELECT to pause, BACK to return
 
 ## Changelog
+### v1.19 (2026-12-31)
+- **Search:** Find individual tracks by voice. Playing a track keeps the rest of your queue.
+- **Queue options:** Long press a search, random or favorites result to choose Play now, Play next or Play last.
+- **Artists:** Long press an artist to pick all songs or a single album (not on the original Pebble and Pebble Steel).
+- **Results:** Track and album results now show the artist, and titles with apostrophes or accents are found.
+- **Lists:** Favorites, Search and Random now have a header, and lists remember your position.
+- **Faster updates:** Track, volume and play state changes made elsewhere show up almost instantly, including on the output volume screen.
+- **Battery:** The watch and phone exchange far fewer messages while the player is open.
+- **Fixes:** Auto-close and vibration settings are saved on the watch, volume no longer jumps when pressed quickly, and commands are no longer lost when sent close together.
+
 ### v1.17 (2026-07-20)
 - **Config:** Add vibration setting to the configuration page. Users can choose:
   - **Default:** single short 40ms pulse

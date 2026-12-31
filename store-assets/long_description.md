@@ -3,7 +3,8 @@ OwnTone Remote
 Control your OwnTone (owntone/owntone) music server from your Pebble watch. Browse results, play/pause, skip tracks, and adjust volume or outputs without touching your phone.
 
 Features
-- Search and browse results
+- Voice search for playlists, artists, albums and tracks (on watches with a microphone)
+- Play now, play next or play last
 - Play, pause, next, previous
 - Adjust volume and switch outputs
 - Favorite items and quick access
