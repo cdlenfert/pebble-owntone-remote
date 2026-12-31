@@ -3,6 +3,7 @@
 #include "messaging.h"
 #include "windows/player.h"
 #include "app_auto_close.h"
+#include "util.h"
 
 // Forward declarations
 static void inbox_received_callback(DictionaryIterator *iterator, void *context);
@@ -15,6 +16,9 @@ static SearchResultsCallback s_results_callback = NULL;
 static OutputsCallback s_outputs_callback = NULL;
 static FavoritesCallback s_favorites_callback = NULL;
 static QueueCallback s_queue_callback = NULL;
+#if !defined(PBL_PLATFORM_APLITE)
+static ArtistAlbumsCallback s_artist_albums_callback = NULL;
+#endif
 
 // Cached player state (helps avoid race where JS replies while UI not yet registered)
 static bool s_have_cached_player = false;
@@ -99,6 +103,12 @@ void message_set_queue_callback(QueueCallback callback) {
   s_queue_callback = callback;
 }
 
+#if !defined(PBL_PLATFORM_APLITE)
+void message_set_artist_albums_callback(ArtistAlbumsCallback callback) {
+  s_artist_albums_callback = callback;
+}
+#endif
+
 static void send_queue_remove(int index) {
   if (index == 0) s_send_attempts = 0;
   free(s_send_queue[index].str);
@@ -146,6 +156,7 @@ static bool command_supersedes(const PendingCommand *a, uint8_t b, const char *b
     case CMD_GET_OUTPUTS:
     case CMD_GET_QUEUE:
     case CMD_GET_FAVORITES:
+    case CMD_GET_ARTIST_ALBUMS:
       return a->cmd == b;
     case CMD_SET_OUTPUT_VOLUME:
       return a->cmd == b && a->str && b_str && strcmp(a->str, b_str) == 0;
@@ -165,9 +176,8 @@ static void send_queue_add(uint8_t cmd, uint8_t type, uint8_t str_key, const cha
   }
   char *copy = NULL;
   if (str) {
-    copy = malloc(strlen(str) + 1);
+    copy = string_copy(str);
     if (!copy) return;
-    strcpy(copy, str);
   }
   s_send_queue[s_send_count++] = (PendingCommand){
     .cmd = cmd, .type = type, .str_key = str_key,
@@ -221,8 +231,8 @@ void message_send_random(ContentType type) {
   send_queue_add(CMD_RANDOM, type, 0, NULL, 0, 0);
 }
 
-void message_send_add_to_queue(const char *uri, ContentType type) {
-  send_queue_add(CMD_ADD_TO_QUEUE, type, KEY_URI, uri, 0, 0);
+void message_send_add_to_queue(const char *uri, ContentType type, QueueMode mode) {
+  send_queue_add(CMD_ADD_TO_QUEUE, type, KEY_URI, uri, KEY_QUEUE_MODE, mode);
 }
 
 void message_send_set_volume(int volume) {
@@ -245,8 +255,38 @@ void message_send_get_favorites(void) {
   message_send_command(CMD_GET_FAVORITES);
 }
 
+#if !defined(PBL_PLATFORM_APLITE)
+void message_send_get_artist_albums(const char *artist_uri) {
+  send_queue_add(CMD_GET_ARTIST_ALBUMS, NO_TYPE, KEY_URI, artist_uri,
+                 KEY_RESULT_COUNT, MAX_ARTIST_ALBUMS);
+}
+#endif
+
 void message_send_play_queue_item(int item_id) {
   send_queue_add(CMD_PLAY_QUEUE_ITEM, NO_TYPE, 0, NULL, KEY_QUEUE_ITEM_ID, item_id);
+}
+
+// String value of a key, pointing into the message. NULL if missing.
+static char *read_string(DictionaryIterator *iterator, uint32_t key) {
+  Tuple *t = dict_find(iterator, key);
+  return t && t->type == TUPLE_CSTRING ? t->value->cstring : NULL;
+}
+
+// Integer value of a key, 0 if missing. The phone sends some numbers as text.
+static int read_int(DictionaryIterator *iterator, uint32_t key) {
+  Tuple *t = dict_find(iterator, key);
+  if (!t) return 0;
+  if (t->type == TUPLE_CSTRING) return atoi(t->value->cstring);
+  if (t->length == 1) return t->type == TUPLE_INT ? t->value->int8 : t->value->uint8;
+  if (t->length == 2) return t->type == TUPLE_INT ? t->value->int16 : t->value->uint16;
+  return t->value->int32;
+}
+
+// Number of items in a list, limited to max. -1 if the message has no such list.
+static int read_count(DictionaryIterator *iterator, uint32_t key, int max) {
+  if (!dict_find(iterator, key)) return -1;
+  int count = read_int(iterator, key);
+  return count < 0 ? 0 : (count > max ? max : count);
 }
 
 static void inbox_received_callback(DictionaryIterator *iterator, void *context) {
@@ -296,190 +336,74 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     }
   }
   
-  // Check for search/random results
-  t = dict_find(iterator, KEY_RESULT_COUNT);
-  if (t && s_results_callback) {
-    int count = t->value->uint8;
-    static char *titles[MAX_RESULTS];
-    static char *uris[MAX_RESULTS];
-    
-    for (int i = 0; i < MAX_RESULTS; i++) {
-      if (titles[i]) {
-        free(titles[i]);
-        titles[i] = NULL;
-      }
-      if (uris[i]) {
-        free(uris[i]);
-        uris[i] = NULL;
-      }
-    }
-    
-    for (int i = 0; i < count && i < MAX_RESULTS; i++) {
-      Tuple *title_t = dict_find(iterator, KEY_RESULT_TITLE_BASE + i);
-      if (title_t) {
-        titles[i] = malloc(strlen(title_t->value->cstring) + 1);
-        if (titles[i]) strcpy(titles[i], title_t->value->cstring);
-      }
-      
-      Tuple *uri_t = dict_find(iterator, KEY_RESULT_URI_BASE + i);
-      if (uri_t) {
-        uris[i] = malloc(strlen(uri_t->value->cstring) + 1);
-        if (uris[i]) strcpy(uris[i], uri_t->value->cstring);
-      }
-    }
-    
-    s_results_callback(count < MAX_RESULTS ? count : MAX_RESULTS, titles, uris);
-    // Free our copies; the callback already duplicated what it needs
-    for (int i = 0; i < MAX_RESULTS; i++) {
-      if (titles[i]) { free(titles[i]); titles[i] = NULL; }
-      if (uris[i])   { free(uris[i]);   uris[i]   = NULL; }
-    }
-  }
-  
-  // Check for outputs list
-  t = dict_find(iterator, KEY_OUTPUT_COUNT);
-  if (t && s_outputs_callback) {
-    int count = t->value->uint8;
-    static char *names[MAX_OUTPUTS];
-    static char *ids[MAX_OUTPUTS];
-    static int volumes[MAX_OUTPUTS];
-    static bool enabled[MAX_OUTPUTS];
-    
-    for (int i = 0; i < MAX_OUTPUTS; i++) {
-      if (names[i]) {
-        free(names[i]);
-        names[i] = NULL;
-      }
-      if (ids[i]) {
-        free(ids[i]);
-        ids[i] = NULL;
-      }
-      volumes[i] = 0;
-      enabled[i] = false;
-    }
-    
-    for (int i = 0; i < count && i < MAX_OUTPUTS; i++) {
-      Tuple *name_t = dict_find(iterator, KEY_OUTPUT_NAME_BASE + i);
-      if (name_t) {
-        names[i] = malloc(strlen(name_t->value->cstring) + 1);
-        if (names[i]) strcpy(names[i], name_t->value->cstring);
-      }
-      
-      Tuple *id_t = dict_find(iterator, KEY_OUTPUT_ID_BASE + i);
-      if (id_t) {
-        ids[i] = malloc(strlen(id_t->value->cstring) + 1);
-        if (ids[i]) strcpy(ids[i], id_t->value->cstring);
-      }
-      
-      Tuple *vol_t = dict_find(iterator, KEY_OUTPUT_VOLUME_BASE + i);
-      if (vol_t) volumes[i] = vol_t->value->uint8;
-      
-      Tuple *en_t = dict_find(iterator, KEY_OUTPUT_ENABLED_BASE + i);
-      if (en_t) enabled[i] = en_t->value->uint8 != 0;
-    }
-    
-    s_outputs_callback(count, names, ids, volumes, enabled);
-    // Free our copies; the callback already duplicated what it needs
-    for (int i = 0; i < MAX_OUTPUTS; i++) {
-      if (names[i]) { free(names[i]); names[i] = NULL; }
-      if (ids[i])   { free(ids[i]);   ids[i]   = NULL; }
-    }
-  }
-  
-  // Check for favorites list
-  t = dict_find(iterator, KEY_FAVORITE_COUNT);
-  if (t && s_favorites_callback) {
-    int count = t->value->uint8;
-    static char *names[MAX_FAVORITES];
-    static int types[MAX_FAVORITES];
-    
-    for (int i = 0; i < MAX_FAVORITES; i++) {
-      if (names[i]) {
-        free(names[i]);
-        names[i] = NULL;
-      }
-      types[i] = 0;
-    }
-    
-    for (int i = 0; i < count && i < MAX_FAVORITES; i++) {
-      Tuple *name_t = dict_find(iterator, favorite_name_key(i));
-      if (name_t) {
-        names[i] = malloc(strlen(name_t->value->cstring) + 1);
-        if (names[i]) strcpy(names[i], name_t->value->cstring);
-      }
-      
-      Tuple *type_t = dict_find(iterator, favorite_type_key(i));
-      if (type_t) {
-        // Handle both integer and string-encoded types coming from JS
-        if (type_t->type == TUPLE_CSTRING) {
-          types[i] = atoi(type_t->value->cstring);
-        } else {
-          types[i] = type_t->value->uint8;
-        }
-      }
-    }
+  // Lists. The strings point into the message, so callbacks copy what they keep.
+  static char *text1[MAX_FAVORITES];
+#if defined(PBL_PLATFORM_APLITE)
+  static char *text2[MAX_RESULTS];
+#else
+  static char *text2[MAX_ARTIST_ALBUMS];
+#endif
+  static char *text3[MAX_RESULTS];
+  static int numbers[MAX_FAVORITES];
 
-    // Favorites received; hand off to callback
-    s_favorites_callback(count, names, types);
-    // Free our copies; the callback already duplicated what it needs
-    for (int i = 0; i < MAX_FAVORITES; i++) {
-      if (names[i]) { free(names[i]); names[i] = NULL; }
+  // Check for search/random results
+  int count = read_count(iterator, KEY_RESULT_COUNT, MAX_RESULTS);
+  if (count >= 0 && s_results_callback) {
+    for (int i = 0; i < count; i++) {
+      text1[i] = read_string(iterator, KEY_RESULT_TITLE_BASE + i);
+      text2[i] = read_string(iterator, KEY_RESULT_URI_BASE + i);
+      text3[i] = read_string(iterator, KEY_RESULT_ARTIST_BASE + i);
     }
+    s_results_callback(count, text1, text3, text2);
   }
-  
+
+#if !defined(PBL_PLATFORM_APLITE)
+  // Check for an artist's albums
+  count = read_count(iterator, KEY_ARTIST_ALBUM_COUNT, MAX_ARTIST_ALBUMS);
+  if (count >= 0 && s_artist_albums_callback) {
+    for (int i = 0; i < count; i++) {
+      text1[i] = read_string(iterator, KEY_ARTIST_ALBUM_NAME_BASE + i);
+      text2[i] = read_string(iterator, KEY_ARTIST_ALBUM_URI_BASE + i);
+    }
+    s_artist_albums_callback(read_string(iterator, KEY_URI), count, text1, text2);
+  }
+#endif
+
+  // Check for outputs list
+  count = read_count(iterator, KEY_OUTPUT_COUNT, MAX_OUTPUTS);
+  if (count >= 0 && s_outputs_callback) {
+    static bool enabled[MAX_OUTPUTS];
+    for (int i = 0; i < count; i++) {
+      text1[i] = read_string(iterator, KEY_OUTPUT_NAME_BASE + i);
+      text2[i] = read_string(iterator, KEY_OUTPUT_ID_BASE + i);
+      numbers[i] = read_int(iterator, KEY_OUTPUT_VOLUME_BASE + i);
+      enabled[i] = read_int(iterator, KEY_OUTPUT_ENABLED_BASE + i) != 0;
+    }
+    s_outputs_callback(count, text1, text2, numbers, enabled);
+  }
+
+  // Check for favorites list
+  count = read_count(iterator, KEY_FAVORITE_COUNT, MAX_FAVORITES);
+  if (count >= 0 && s_favorites_callback) {
+    for (int i = 0; i < count; i++) {
+      text1[i] = read_string(iterator, favorite_name_key(i));
+      numbers[i] = read_int(iterator, favorite_type_key(i));
+    }
+    s_favorites_callback(count, text1, numbers);
+  }
+
   // Check for queue list
-  t = dict_find(iterator, KEY_QUEUE_COUNT);
-  if (t && s_queue_callback) {
-    int count = t->value->uint8;
-    int selected_index = 0;
-    
-    // Get selected index if available
-    Tuple *selected_t = dict_find(iterator, KEY_QUEUE_SELECTED);
-    if (selected_t) {
-      selected_index = selected_t->value->int8;
-    }
-    
-    static char *titles[MAX_QUEUE_ITEMS];
+  count = read_count(iterator, KEY_QUEUE_COUNT, MAX_QUEUE_ITEMS);
+  if (count >= 0 && s_queue_callback) {
     static char *artists[MAX_QUEUE_ITEMS];
-    static int item_ids[MAX_QUEUE_ITEMS];
-    
-    for (int i = 0; i < MAX_QUEUE_ITEMS; i++) {
-      if (titles[i]) {
-        free(titles[i]);
-        titles[i] = NULL;
-      }
-      if (artists[i]) {
-        free(artists[i]);
-        artists[i] = NULL;
-      }
-      item_ids[i] = 0;
+    for (int i = 0; i < count; i++) {
+      text1[i] = read_string(iterator, KEY_QUEUE_TITLE_BASE + i);
+      artists[i] = read_string(iterator, KEY_QUEUE_ARTIST_BASE + i);
+      numbers[i] = read_int(iterator, KEY_QUEUE_ITEM_ID_BASE + i);
     }
-    
-    for (int i = 0; i < count && i < MAX_QUEUE_ITEMS; i++) {
-      Tuple *title_t = dict_find(iterator, KEY_QUEUE_TITLE_BASE + i);
-      if (title_t) {
-        titles[i] = malloc(strlen(title_t->value->cstring) + 1);
-        if (titles[i]) strcpy(titles[i], title_t->value->cstring);
-      }
-      
-      Tuple *artist_t = dict_find(iterator, KEY_QUEUE_ARTIST_BASE + i);
-      if (artist_t) {
-        artists[i] = malloc(strlen(artist_t->value->cstring) + 1);
-        if (artists[i]) strcpy(artists[i], artist_t->value->cstring);
-      }
-      
-      Tuple *id_t = dict_find(iterator, KEY_QUEUE_ITEM_ID_BASE + i);
-      if (id_t) item_ids[i] = id_t->value->int32;
-    }
-    
-    s_queue_callback(count, titles, artists, item_ids, selected_index);
-    // Free our copies; the callback already duplicated what it needs
-    for (int i = 0; i < MAX_QUEUE_ITEMS; i++) {
-      if (titles[i])  { free(titles[i]);  titles[i]  = NULL; }
-      if (artists[i]) { free(artists[i]); artists[i] = NULL; }
-    }
+    s_queue_callback(count, text1, artists, numbers, read_int(iterator, KEY_QUEUE_SELECTED));
   }
-  
+
   // Check for player auto-close timeout setting
   t = dict_find(iterator, KEY_PLAYER_AUTO_CLOSE_TIMEOUT);
   if (t) {

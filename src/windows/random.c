@@ -14,9 +14,9 @@ static ContentType s_pending_type = CONTENT_TYPE_PLAYLIST;
 // Simple short vibration helper — prefer the short pulse API for compatibility.
 // Use centralized vibration helper from messaging.c
 
-static void random_results_handler(int count, char *titles[], char *uris[]) {
+static void random_results_handler(int count, char *titles[], char *artists[], char *uris[]) {
   message_set_results_callback(NULL);
-  results_window_push(count, titles, uris, s_pending_type);
+  results_window_push(count, titles, artists, uris, s_pending_type);
 }
 
 // ── ListWindowConfig callbacks ───────────────────────────────────────────────
@@ -58,6 +58,8 @@ static void random_on_unload(void *_ctx) {
 
 void random_window_push(void) {
   list_window_push(&(ListWindowConfig){
+    .header         = "Random",
+    .header_icon    = RESOURCE_ID_ICON_HEADER_RANDOM,
     .get_num_rows   = random_get_num_rows,
     .draw_row       = random_draw_row,
     .on_select      = random_on_select,

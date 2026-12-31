@@ -12,6 +12,10 @@
 // window_disappear, so child windows (e.g. player) always get a clean heap.
 
 typedef struct {
+  // Optional title bar (see list_header.h). header must outlive the window.
+  const char *header;
+  uint32_t    header_icon;   // resource ID, or 0 for none
+
   // Required: row count and row rendering.
   uint16_t (*get_num_rows)(void *ctx);
   void     (*draw_row)(GContext *gctx, const Layer *cell_layer,

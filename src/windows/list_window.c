@@ -1,5 +1,6 @@
 #include <pebble.h>
 #include "list_window.h"
+#include "list_header.h"
 #include "../app_auto_close.h"
 
 // Magic value stored in ListWindowState to verify a Window is a list window
@@ -10,6 +11,8 @@ typedef struct {
   uint32_t        magic;
   ListWindowConfig config;   // copy of caller's config
   MenuLayer      *menu_layer;
+  Layer          *header;
+  MenuIndex       selected;  // restored when the MenuLayer is recreated
 } ListWindowState;
 
 // ── Private helpers ──────────────────────────────────────────────────────────
@@ -34,6 +37,9 @@ static void priv_make_menu_layer(Window *window) {
 
   Layer *root = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(root);
+  if (s->config.header) {
+    bounds = list_header_add(&s->header, window, s->config.header_icon, s->config.header);
+  }
 
   s->menu_layer = menu_layer_create(bounds);
   menu_layer_set_callbacks(s->menu_layer, s, (MenuLayerCallbacks){
@@ -43,6 +49,7 @@ static void priv_make_menu_layer(Window *window) {
     .select_long_click  = s->config.on_select_long      ? priv_select_long        : NULL,
     .selection_changed  = priv_selection_changed,
   });
+  menu_layer_set_selected_index(s->menu_layer, s->selected, MenuRowAlignCenter, false);
   menu_layer_set_click_config_onto_window(s->menu_layer, window);
   layer_add_child(root, menu_layer_get_layer(s->menu_layer));
 }
@@ -107,9 +114,11 @@ static void priv_window_disappear(Window *window) {
   ListWindowState *s = priv_get_state(window);
   if (!s) return;
   if (s->menu_layer) {
+    s->selected = menu_layer_get_selected_index(s->menu_layer);
     menu_layer_destroy(s->menu_layer);
     s->menu_layer = NULL;
   }
+  list_header_destroy(&s->header);
 }
 
 static void priv_window_unload(Window *window) {
@@ -119,6 +128,7 @@ static void priv_window_unload(Window *window) {
       menu_layer_destroy(s->menu_layer);
       s->menu_layer = NULL;
     }
+    list_header_destroy(&s->header);
     if (s->config.on_unload)
       s->config.on_unload(s->config.context);
     free(s);
@@ -135,6 +145,8 @@ void list_window_push(const ListWindowConfig *config) {
   state->magic      = LIST_WINDOW_MAGIC;
   state->config     = *config;   // shallow copy of config struct
   state->menu_layer = NULL;
+  state->header     = NULL;
+  state->selected   = MenuIndex(0, 0);
 
   Window *window = window_create();
   window_set_user_data(window, state);

@@ -11,6 +11,7 @@ var MessageKeys = {
   URI: 3,
   VOLUME: 4,
   OUTPUT_ID: 5,
+  QUEUE_MODE: 6,
   
   RESULT_COUNT: 10,
   RESULT_TITLE_BASE: 20,
@@ -42,9 +43,14 @@ var MessageKeys = {
   
   QUEUE_ITEM_ID: 180,
   PLAYER_AUTO_CLOSE_TIMEOUT: 190,
-  APP_AUTO_CLOSE_TIMEOUT: 191
-  ,
-  VIBRATION: 192
+  APP_AUTO_CLOSE_TIMEOUT: 191,
+  VIBRATION: 192,
+
+  RESULT_ARTIST_BASE: 200,
+
+  ARTIST_ALBUM_COUNT: 210,
+  ARTIST_ALBUM_NAME_BASE: 220,
+  ARTIST_ALBUM_URI_BASE: 240
 };
 
 // Command types
@@ -67,17 +73,26 @@ var Commands = {
   GET_QUEUE: 16,
   PLAY_QUEUE_ITEM: 17,
   STOP_UPDATES: 18,
-  CHECK_UPDATES: 19
+  CHECK_UPDATES: 19,
+  GET_ARTIST_ALBUMS: 20
 };
 
 // Content types
 var ContentTypes = {
   PLAYLIST: 0,
   ARTIST: 1,
-  ALBUM: 2
+  ALBUM: 2,
+  TRACK: 3
 };
 
-var ContentTypeNames = ["playlist", "artist", "album"];
+// How ADD_TO_QUEUE adds an item
+var QueueModes = {
+  PLAY_NOW: 0,
+  PLAY_NEXT: 1,
+  PLAY_LAST: 2
+};
+
+var ContentTypeNames = ["playlist", "artist", "album", "track"];
 
 // Outgoing messages, sent one at a time and retried on failure. Player state is
 // only sent when it changes, so a lost message would leave the watch out of date.
@@ -498,10 +513,39 @@ function sendVolume() {
   });
 }
 
+var TRACK_SEARCH_LIMIT = 100;
+
+// Sort by how well the title matches: exact, then starting with the query, then
+// the rest. Items that match equally well keep their order.
+function closestTitles(items, query) {
+  var pattern = query.replace(/_/g, '.');
+  var exact = new RegExp('^' + pattern + '$', 'i');
+  var prefix = new RegExp('^' + pattern + '\\b', 'i');
+  var groups = [[], [], []];
+  items.forEach(function(item) {
+    var title = item.title || '';
+    groups[exact.test(title) ? 0 : (prefix.test(title) ? 1 : 2)].push(item);
+  });
+  return groups[0].concat(groups[1], groups[2]);
+}
+
+// Shorten text to a number of UTF-8 bytes, so a full page of results fits the
+// watch's message buffer.
+function clip(text, maxBytes) {
+  text = String(text);
+  while (unescape(encodeURIComponent(text)).length > maxBytes) {
+    text = text.slice(0, -1).replace(/[\uD800-\uDBFF]$/, '');
+  }
+  return text;
+}
+
 function search(type, query) {
   // Sanitize query: remove common punctuation and collapse whitespace so
   // server receives clean terms (helps dictation results).
   if (typeof query === 'string') {
+    // OwnTone matches with SQL LIKE, where _ stands for any one character. Use it
+    // for apostrophes inside words and accented letters, so "Don't" still matches.
+    query = query.replace(/(\w)['\u2019](?=\w)/g, '$1_').replace(/[\u00C0-\u024F]/g, '_');
     // Remove characters that are not word chars or whitespace
     query = query.replace(/[^\w\s]/g, ' ');
     // Collapse multiple spaces and trim
@@ -510,7 +554,14 @@ function search(type, query) {
 
   var typeName = ContentTypeNames[type] || 'playlist';
   var url = Config.OWNTONE_BASE + '/api/search?type=' + encodeURIComponent(typeName) + 
-            '&query=' + encodeURIComponent(query) + '&limit=' + Config.MAX_RESULTS;
+            '&query=' + encodeURIComponent(query);
+  if (type === ContentTypes.TRACK) {
+    // Many titles can share a word and OwnTone sorts them by name, so get more
+    // than fit on the watch and pick the closest.
+    url += '&media_kind=music&limit=' + TRACK_SEARCH_LIMIT;
+  } else {
+    url += '&limit=' + Config.MAX_RESULTS;
+  }
   
   httpGet(url, function(status, response) {
     if (status === 200) {
@@ -526,7 +577,7 @@ function search(type, query) {
         } else if (data.albums && data.albums.items) {
           items = data.albums.items;
         } else if (data.tracks && data.tracks.items) {
-          items = data.tracks.items;
+          items = closestTitles(data.tracks.items, query).slice(0, Config.MAX_RESULTS);
         }
         
         sendResults(items);
@@ -589,14 +640,50 @@ function sendResults(items) {
     var title = items[i].name || items[i].title || 'Unknown';
     var uri = items[i].uri || items[i].path || '';
     
-    dict[MessageKeys.RESULT_TITLE_BASE + i] = title;
+    dict[MessageKeys.RESULT_TITLE_BASE + i] = clip(title, 63);
+    if (items[i].artist) { // tracks and albums
+      dict[MessageKeys.RESULT_ARTIST_BASE + i] = clip(items[i].artist, 47);
+    }
     dict[MessageKeys.RESULT_URI_BASE + i] = uri;
   }
   
   sendToPebble(dict);
 }
 
-function addToQueue(uri, type) {
+// Send an artist's albums. max: how many the watch can show.
+function getArtistAlbums(artistUri, max) {
+  function reply(albums) {
+    var dict = {};
+    dict[MessageKeys.URI] = artistUri;
+    dict[MessageKeys.ARTIST_ALBUM_COUNT] = albums.length;
+    albums.forEach(function(album, i) {
+      dict[MessageKeys.ARTIST_ALBUM_NAME_BASE + i] = clip(album.name || 'Unknown', 40);
+      dict[MessageKeys.ARTIST_ALBUM_URI_BASE + i] = album.uri;
+    });
+    sendToPebble(dict, { kind: 'artist-albums' });
+  }
+
+  var match = /^library:artist:(\d+)$/.exec(artistUri);
+  if (!match) {
+    reply([]);
+    return;
+  }
+  httpGet(Config.OWNTONE_BASE + '/api/library/artists/' + match[1] + '/albums?limit=' + max, function(status, response) {
+    var albums = [];
+    try {
+      if (status === 200) albums = JSON.parse(response).items || [];
+    } catch (e) {
+      console.log('Error parsing albums: ' + e);
+    }
+    reply(albums.slice(0, max));
+  });
+}
+
+function addToQueue(uri, type, mode) {
+  if (mode === QueueModes.PLAY_NEXT || mode === QueueModes.PLAY_LAST || type === ContentTypes.TRACK) {
+    insertInQueue(uri, mode);
+    return;
+  }
   var shuffle = 'true';
   if (type === ContentTypes.ALBUM) shuffle = 'false';
   
@@ -605,6 +692,37 @@ function addToQueue(uri, type) {
   
   httpPost(url, function(status, response) {
     afterCommand('Add to queue', status, 500, false);
+  });
+}
+
+// Add to the queue without replacing it. PLAY_NOW goes in after the current item
+// and skips to it.
+function insertInQueue(uri, mode) {
+  httpGet(Config.OWNTONE_BASE + '/api/queue?id=now_playing', function(status, response) {
+    var data;
+    try {
+      data = JSON.parse(response);
+    } catch (e) {
+      data = null;
+    }
+    if (status !== 200 || !data) {
+      afterCommand('Add to queue', status === 200 ? 0 : status, 0, false);
+      return;
+    }
+    var current = data.items && data.items[0]; // none when stopped
+    var position = current ? current.position + 1 : 0;
+    // Always give a position: with shuffle on, OwnTone reshuffles everything
+    // after the current item when a plain add puts something at the end.
+    if (mode === QueueModes.PLAY_LAST) position = data.count || 0;
+
+    var url = Config.OWNTONE_BASE + '/api/queue/items/add?uris=' + encodeURIComponent(uri) +
+              '&position=' + position;
+    if (mode !== QueueModes.PLAY_NEXT && mode !== QueueModes.PLAY_LAST) {
+      url += '&playback=start&playback_from_position=' + position;
+    }
+    httpPost(url, function(status) {
+      afterCommand('Add to queue', status, 500, false);
+    });
   });
 }
 
@@ -937,9 +1055,13 @@ Pebble.addEventListener('appmessage', function(e) {
       break;
       
     case Commands.ADD_TO_QUEUE:
-      addToQueue(arg('URI'), arg('TYPE'));
+      addToQueue(arg('URI'), arg('TYPE'), arg('QUEUE_MODE'));
       break;
       
+    case Commands.GET_ARTIST_ALBUMS:
+      getArtistAlbums(arg('URI'), arg('RESULT_COUNT'));
+      break;
+
     case Commands.GET_OUTPUTS:
       outputsActive = true;
       getOutputs(true);

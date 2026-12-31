@@ -1,13 +1,16 @@
 #include <pebble.h>
 #include "favorites.h"
-#include "search.h"
+#include "results.h"
+#include "list_header.h"
 #include "player.h"
 #include "../message_keys.h"
 #include "../messaging.h"
 #include "../app_auto_close.h"
+#include "../util.h"
 
 static Window *s_window;
 static MenuLayer *s_menu_layer;
+static Layer *s_header;
 
 static int s_count = 0;
 // Heap-allocated on demand so the ~960 byte name buffer is only resident
@@ -21,11 +24,11 @@ static int s_types[MAX_FAVORITES];
 static bool s_showing_categories = true;
 static int s_selected_category = 0; // 0=playlists, 1=artists, 2=albums
 
-static void search_results_handler(int count, char *titles[], char *uris[]) {
+static void search_results_handler(int count, char *titles[], char *artists[], char *uris[]) {
   // When search results come back, show them using the selected category's type
   if (count > 0) {
     // Use the selected category as the content type (0=playlist, 1=artist, 2=album)
-    results_window_push(count, titles, uris, s_selected_category);
+    results_window_push(count, titles, artists, uris, s_selected_category);
   } else {
     message_vibrate_light();
   }
@@ -136,54 +139,36 @@ static void click_config_provider(void *context) {
 }
 
 static void window_load(Window *window) {
-  Layer *window_layer = window_get_root_layer(window);
-  GRect bounds = layer_get_bounds(window_layer);
-  
+  // Request favorites from phone. window_appear creates the layers.
+  message_set_favorites_callback(favorites_data_handler);
+  message_send_get_favorites();
+}
+
+static void window_appear(Window *window) {
+  // Start from the categories, also when coming back from the results
   s_showing_categories = true;
-  
+  if (s_menu_layer) return;
+
+  GRect bounds = list_header_add(&s_header, window, RESOURCE_ID_ICON_HEADER_FAVORITES, "Favorites");
   s_menu_layer = menu_layer_create(bounds);
   menu_layer_set_callbacks(s_menu_layer, NULL, (MenuLayerCallbacks){
     .get_num_rows = menu_get_num_rows,
     .draw_row = menu_draw_row,
     .select_click = menu_select
   });
-  
+  menu_layer_set_selected_index(s_menu_layer, MenuIndex(0, s_selected_category), MenuRowAlignCenter, false);
   window_set_click_config_provider(window, click_config_provider);
-  layer_add_child(window_layer, menu_layer_get_layer(s_menu_layer));
-  
-  // Request favorites from phone
-  message_set_favorites_callback(favorites_data_handler);
-  message_send_get_favorites();
-}
-
-static void window_appear(Window *window) {
-  // Recreate MenuLayer if it was freed while another window was on top.
-  if (!s_menu_layer) {
-    Layer *window_layer = window_get_root_layer(window);
-    GRect bounds = layer_get_bounds(window_layer);
-    s_menu_layer = menu_layer_create(bounds);
-    menu_layer_set_callbacks(s_menu_layer, NULL, (MenuLayerCallbacks){
-      .get_num_rows = menu_get_num_rows,
-      .draw_row = menu_draw_row,
-      .select_click = menu_select
-    });
-    window_set_click_config_provider(window, click_config_provider);
-    layer_add_child(window_layer, menu_layer_get_layer(s_menu_layer));
-  }
-  // Reset to categories view when window appears
-  s_showing_categories = true;
-  if (s_menu_layer) {
-    menu_layer_reload_data(s_menu_layer);
-  }
+  layer_add_child(window_get_root_layer(window), menu_layer_get_layer(s_menu_layer));
 }
 
 static void window_disappear(Window *window) {
-  // Free MenuLayer so child windows (player, etc.) have more heap for bitmaps.
-  // window_appear recreates it when this window returns to the top.
+  // Free the layers so child windows (player, etc.) have more heap for bitmaps.
+  // window_appear recreates them when this window returns to the top.
   if (s_menu_layer) {
     menu_layer_destroy(s_menu_layer);
     s_menu_layer = NULL;
   }
+  list_header_destroy(&s_header);
 }
 
 static void cleanup_favorites_data(void) {
@@ -198,10 +183,8 @@ static void cleanup_favorites_data(void) {
 
 static void window_unload(Window *window) {
   message_set_favorites_callback(NULL);
-  if (s_menu_layer) {
-    menu_layer_destroy(s_menu_layer);
-    s_menu_layer = NULL;
-  }
+  message_set_results_callback(NULL);  // don't open results after the user has left
+  window_disappear(window);
   cleanup_favorites_data();
   window_destroy(window);
   s_window = NULL;
@@ -209,6 +192,7 @@ static void window_unload(Window *window) {
 
 void favorites_window_push(void) {
   if (!s_window) {
+    s_selected_category = 0;
     s_window = window_create();
     window_set_window_handlers(s_window, (WindowHandlers){
       .load = window_load,
@@ -225,10 +209,7 @@ void favorites_set_data(int count, char *names[], int types[]) {
   s_count = count > MAX_FAVORITES ? MAX_FAVORITES : count;
   
   for (int i = 0; i < s_count; i++) {
-    if (names[i]) {
-      s_names[i] = malloc(strlen(names[i]) + 1);
-      if (s_names[i]) strcpy(s_names[i], names[i]);
-    }
+    s_names[i] = string_copy(names[i]);
     s_types[i] = types[i];
   }
 

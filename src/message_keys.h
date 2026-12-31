@@ -21,6 +21,7 @@ typedef enum {
   CMD_GET_QUEUE = 16,
   CMD_PLAY_QUEUE_ITEM = 17,
   CMD_STOP_UPDATES = 18, // Phone stops pushing player state (GET_PLAYER_STATE restarts it)
+  CMD_GET_ARTIST_ALBUMS = 20,
   CMD_CHECK_UPDATES = 19 // Wakes the phone app; it answers only if something changed
 } CommandType;
 
@@ -28,8 +29,17 @@ typedef enum {
 typedef enum {
   CONTENT_TYPE_PLAYLIST = 0,
   CONTENT_TYPE_ARTIST = 1,
-  CONTENT_TYPE_ALBUM = 2
+  CONTENT_TYPE_ALBUM = 2,
+  CONTENT_TYPE_TRACK = 3
 } ContentType;
+
+// How CMD_ADD_TO_QUEUE adds an item. Playing now replaces the queue, except for
+// a track, which starts right after the current one and keeps the rest.
+typedef enum {
+  QUEUE_MODE_PLAY_NOW = 0,
+  QUEUE_MODE_PLAY_NEXT = 1,
+  QUEUE_MODE_PLAY_LAST = 2
+} QueueMode;
 
 // Message keys (must match appinfo.json)
 typedef enum {
@@ -39,6 +49,7 @@ typedef enum {
   KEY_URI = 3,
   KEY_VOLUME = 4,
   KEY_OUTPUT_ID = 5,
+  KEY_QUEUE_MODE = 6,
   
   KEY_RESULT_COUNT = 10,
   KEY_RESULT_TITLE_BASE = 20,
@@ -70,9 +81,14 @@ typedef enum {
   
   KEY_QUEUE_ITEM_ID = 180,
   KEY_PLAYER_AUTO_CLOSE_TIMEOUT = 190,
-  KEY_APP_AUTO_CLOSE_TIMEOUT = 191
-  ,
-  KEY_VIBRATION = 192
+  KEY_APP_AUTO_CLOSE_TIMEOUT = 191,
+  KEY_VIBRATION = 192,
+
+  KEY_RESULT_ARTIST_BASE = 200, // tracks and albums
+
+  KEY_ARTIST_ALBUM_COUNT = 210,
+  KEY_ARTIST_ALBUM_NAME_BASE = 220,
+  KEY_ARTIST_ALBUM_URI_BASE = 240
 } MessageKey;
 
 // Vibration settings sent from the config page (wire values)

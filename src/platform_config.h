@@ -12,6 +12,7 @@
 #else
   #define PLATFORM_INBOX_SIZE    2048
   #define PLATFORM_OUTBOX_SIZE   512
+  #define MAX_ARTIST_ALBUMS      20  // no artist screen on Aplite
 #endif
 
 #define MAX_QUEUE_ITEMS        10

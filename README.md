@@ -15,9 +15,12 @@ A modern, extensible remote control for OwnTone music server on Pebble smartwatc
 - Configurable app auto-close after returning to main menu
 
 ### Search
-- Voice search for playlists, artists, and albums
+- Voice search for playlists, artists, albums, and tracks
 - View search results
-- Add selected items to queue (clears queue, starts playback, shuffles by default)
+- Play a playlist, artist or album (clears queue, starts playback, shuffles by default)
+- Play a track right away and keep the rest of the queue
+- Long press a playlist, album or track for Play now, Play next, or Play last
+- Long press an artist to choose All Songs or one of their albums (long press those for the same options). On the original Pebble, artists show the same options as other results
 
 ### Random Selection
 - Get random playlists, artists, or albums
@@ -87,9 +90,10 @@ pebble install --phone <phone-ip>
 ## Usage
 Quick Navigation
 **Long-press SELECT button (500ms) for instant navigation:**
-- From **any menu** (Main Menu, Favorites, Search, Random, Results): Jump to **Player**
+- From **any menu** (Main Menu, Favorites, Search, Random): Jump to **Player**
 - From **Player**: Jump to **Outputs** list
 - From **Output Volume window**: Jump to **Player**
+- **Results** list: Long-press shows Play now / Play next / Play last, or an artist's albums
 - **Outputs list** preserves existing behavior: Long-press toggles output on/off
 
 This provides fast access to the player from anywhere in the app.
@@ -108,10 +112,10 @@ This provides fast access to the player from anywhere in the app.
 - Icons update based on playback state
 
 ### Search/Random Flow
-1. Select content type (Playlist, Artist, Album) (long press: jump to Player)
+1. Select content type (Playlist, Artist, Album; also Track in Search) (long press: jump to Player)
 2. Speak your search query (Search only)
 3. View results
-4. Select an item to add to queue
+4. Select an item to play it, or long press for Play now / Play next / Play last
 
 ### Outputs
 1. View list of outputs (shows ON/OFF status and volume)
@@ -202,7 +206,6 @@ This provides fast access to the player from anywhere in the app.
 
 - **Favorites Management**: Configure favorite playlists/artists/albums via web interface
 - **Output Defaults**: Set default volumes for each output
-- **Track Search**: Add individual tracks without clearing queue
 - **Smart Playlists**: Quick access to OwnTone smart playlists
 
 ## Technical Details
