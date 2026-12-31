@@ -20,7 +20,8 @@ typedef enum {
   CMD_PAUSE = 15,
   CMD_GET_QUEUE = 16,
   CMD_PLAY_QUEUE_ITEM = 17,
-  CMD_STOP_UPDATES = 18  // Phone stops pushing player state (GET_PLAYER_STATE restarts it)
+  CMD_STOP_UPDATES = 18, // Phone stops pushing player state (GET_PLAYER_STATE restarts it)
+  CMD_CHECK_UPDATES = 19 // Wakes the phone app; it answers only if something changed
 } CommandType;
 
 // Content types for search/random

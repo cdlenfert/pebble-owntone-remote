@@ -51,6 +51,13 @@ static bool s_send_in_flight = false;  // s_send_queue[0] is in the outbox
 static AppTimer *s_send_timer = NULL;
 static bool s_updates_requested = false;
 
+// iOS suspends the phone app while the phone is locked, which stops its socket
+// and timers. Only a Bluetooth message wakes it, so the watch sends a small one
+// regularly for as long as it wants player updates.
+#define CHECK_PLAYING_MS   5000
+#define CHECK_IDLE_MS      15000
+static AppTimer *s_check_timer = NULL;
+
 void message_init(void) {
   APP_LOG(APP_LOG_LEVEL_INFO, "messaging: message_init() called");
   app_message_register_inbox_received(inbox_received_callback);
@@ -169,14 +176,40 @@ static void send_queue_add(uint8_t cmd, uint8_t type, uint8_t str_key, const cha
   send_queue_pump();
 }
 
+static void check_timer_callback(void *data);
+
+static void schedule_check(void) {
+  if (s_check_timer) {
+    app_timer_cancel(s_check_timer);
+    s_check_timer = NULL;
+  }
+  if (!s_updates_requested) return;
+  s_check_timer = app_timer_register(
+      s_cached_state == PLAYER_STATE_PLAYING ? CHECK_PLAYING_MS : CHECK_IDLE_MS,
+      check_timer_callback, NULL);
+}
+
+static void check_timer_callback(void *data) {
+  s_check_timer = NULL;
+  // A waiting command wakes the phone just as well
+  if (s_send_count == 0 && connection_service_peek_pebble_app_connection()) {
+    message_send_command(CMD_CHECK_UPDATES);
+  }
+  schedule_check();
+}
+
 void message_send_command(CommandType cmd) {
-  if (cmd == CMD_GET_PLAYER_STATE) s_updates_requested = true;
+  if (cmd == CMD_GET_PLAYER_STATE) {
+    s_updates_requested = true;
+    schedule_check();
+  }
   send_queue_add(cmd, NO_TYPE, 0, NULL, 0, 0);
 }
 
 void message_stop_player_updates(void) {
   if (!s_updates_requested) return;
   s_updates_requested = false;
+  schedule_check();
   message_send_command(CMD_STOP_UPDATES);
 }
 
@@ -241,7 +274,9 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     if (vol_t) volume = vol_t->value->uint8;
 
     // Cache the latest player state so UI can pick it up after a race
+    bool state_changed = (state != s_cached_state);
     s_cached_state = state;
+    if (state_changed) schedule_check();  // the interval depends on it
     strncpy(s_cached_track, track, sizeof(s_cached_track)-1);
     s_cached_track[sizeof(s_cached_track)-1] = '\0';
     strncpy(s_cached_artist, artist, sizeof(s_cached_artist)-1);
@@ -470,10 +505,12 @@ static void inbox_dropped_callback(AppMessageResult reason, void *context) {
 }
 
 // Commands that must not run twice. After a timeout the phone may already have
-// handled the message, so these are dropped instead of resent.
+// handled the message, so these are dropped instead of resent. Checks are
+// dropped too, since another one follows shortly.
 static bool command_is_repeatable(uint8_t cmd) {
   return cmd != CMD_PLAY_PAUSE && cmd != CMD_NEXT && cmd != CMD_PREVIOUS &&
-         cmd != CMD_TOGGLE_OUTPUT && cmd != CMD_ADD_TO_QUEUE;
+         cmd != CMD_TOGGLE_OUTPUT && cmd != CMD_ADD_TO_QUEUE &&
+         cmd != CMD_CHECK_UPDATES;
 }
 
 static void outbox_failed_callback(DictionaryIterator *iterator, AppMessageResult reason, void *context) {

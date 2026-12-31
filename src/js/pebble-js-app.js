@@ -66,7 +66,8 @@ var Commands = {
   PAUSE: 15,
   GET_QUEUE: 16,
   PLAY_QUEUE_ITEM: 17,
-  STOP_UPDATES: 18
+  STOP_UPDATES: 18,
+  CHECK_UPDATES: 19
 };
 
 // Content types
@@ -172,12 +173,17 @@ function httpPost(url, callback) {
 // While the watch is showing player state, listen for change events on OwnTone's
 // websocket, and message the watch only when something it displays has changed.
 // Polling OwnTone is the fallback when the websocket is not available.
+//
+// iOS suspends this script while the phone is locked, so neither the websocket
+// nor the timers can be relied on. The watch sends CHECK_UPDATES regularly, which
+// wakes the script for long enough to look for changes.
 var POLL_CONNECTED_MS = 60000;  // websocket open: only guards against a dead socket
 var POLL_PLAYING_MS = 5000;
 var POLL_IDLE_MS = 15000;
 var RECONNECT_MS = 30000;
 var EVENT_DEBOUNCE_MS = 200;    // OwnTone sends several events per track change
 var VOLUME_SETTLE_MS = 1500;
+var REFRESH_STALE_MS = 8000;    // give up on a request lost while suspended
 
 var updatesActive = false;
 var socket = null;
@@ -189,6 +195,8 @@ var eventTimer = null;
 var lastState = null;           // last state read from OwnTone
 var lastSent = null;            // JSON of the last state sent to the watch
 var refreshBusy = false;
+var refreshId = 0;
+var refreshStarted = 0;
 var refreshAgain = false;
 var refreshForce = false;
 
@@ -209,6 +217,17 @@ function startUpdates() {
   updatesActive = true;
   connectSocket();
   refreshState(true);
+  schedulePoll();
+}
+
+// The watch woke us up: look for changes missed while suspended.
+function checkUpdates() {
+  if (!updatesActive) { // the script was restarted
+    startUpdates();
+    return;
+  }
+  connectSocket();
+  refreshAll();
   schedulePoll();
 }
 
@@ -299,12 +318,15 @@ function refreshAll() {
 // force: send it even if unchanged, to correct what the watch is showing.
 function refreshState(force) {
   if (force) refreshForce = true;
-  if (refreshBusy) {
+  if (refreshBusy && Date.now() - refreshStarted < REFRESH_STALE_MS) {
     refreshAgain = true;
     return;
   }
   refreshBusy = true;
+  refreshStarted = Date.now();
+  var id = ++refreshId;
   fetchState(function(state) {
+    if (id !== refreshId) return; // replaced by a newer refresh
     refreshBusy = false;
     if (state) {
       var playingChanged = isPlaying(state) !== isPlaying(lastState);
@@ -874,6 +896,10 @@ Pebble.addEventListener('appmessage', function(e) {
       startUpdates();
       break;
       
+    case Commands.CHECK_UPDATES:
+      checkUpdates();
+      break;
+
     case Commands.STOP_UPDATES:
       stopUpdates();
       break;
