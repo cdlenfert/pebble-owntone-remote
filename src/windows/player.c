@@ -3,7 +3,7 @@
 #include "../message_keys.h"
 #include "../messaging.h"
 #include "../app_auto_close.h"
-#include "outputs.h"
+#include "playback_menu.h"
 
 static Window *s_window;
 static TextLayer *s_track_layer;
@@ -496,8 +496,7 @@ static void down_long_click_release_handler(ClickRecognizerRef recognizer, void 
 
 static void player_select_long_click(ClickRecognizerRef recognizer, void *context) {
   reset_auto_close_timer();
-  // Long-press Select on Player -> go to Outputs
-  outputs_window_push();
+  playback_menu_push();
 }
 
 static void click_config_provider(void *context) {

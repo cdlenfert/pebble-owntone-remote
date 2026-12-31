@@ -22,6 +22,8 @@ var MessageKeys = {
   PLAYER_ARTIST: 42,
   PLAYER_ALBUM: 43,
   PLAYER_VOLUME: 44,
+  PLAYER_SHUFFLE: 45,
+  PLAYER_REPEAT: 46,
   
   OUTPUT_COUNT: 50,
   OUTPUT_NAME_BASE: 60,
@@ -74,8 +76,13 @@ var Commands = {
   PLAY_QUEUE_ITEM: 17,
   STOP_UPDATES: 18,
   CHECK_UPDATES: 19,
-  GET_ARTIST_ALBUMS: 20
+  GET_ARTIST_ALBUMS: 20,
+  SET_SHUFFLE: 21,
+  SET_REPEAT: 22
 };
+
+// OwnTone's repeat modes, in the order of the watch's RepeatMode
+var RepeatModes = ['off', 'all', 'single'];
 
 // Content types
 var ContentTypes = {
@@ -228,6 +235,8 @@ var volumeTimer = null;
 var volumeBusy = false;
 var volumePending = false;
 
+var optionChanges = {};         // shuffle and repeat changes from the watch, by message key
+
 function startUpdates() {
   updatesActive = true;
   connectSocket();
@@ -305,7 +314,7 @@ function openSocket(url) {
     if (ws !== socket) return;
     console.log('Websocket connected');
     socketOpen = true;
-    ws.send(JSON.stringify({ notify: ['player', 'volume', 'queue', 'outputs'] }));
+    ws.send(JSON.stringify({ notify: ['player', 'volume', 'queue', 'outputs', 'options'] }));
     refreshAll(); // catch anything missed while connecting
     schedulePoll();
   };
@@ -358,19 +367,29 @@ function refreshState(force) {
   });
 }
 
-// JSON of a state with its volume replaced, to compare everything else.
-function stateKey(state, volume) {
+// Settings the watch is changing right now, by message key. It already shows
+// these values, which OwnTone may not report yet.
+function heldValues() {
+  var now = Date.now();
+  var held = {};
+  if (now < volumeHoldUntil) held[MessageKeys.PLAYER_VOLUME] = volumeTarget;
+  for (var key in optionChanges) {
+    if (now < optionChanges[key].holdUntil) held[key] = optionChanges[key].value;
+  }
+  return held;
+}
+
+function withValues(state, values) {
   var copy = JSON.parse(JSON.stringify(state));
-  copy[MessageKeys.PLAYER_VOLUME] = volume;
-  return JSON.stringify(copy);
+  for (var key in values) copy[key] = values[key];
+  return copy;
 }
 
 function sendState(state, force) {
-  if (Date.now() < volumeHoldUntil) {
-    // The watch is changing the volume and already shows the new value
-    if (!force && lastSent && stateKey(state, 0) === stateKey(JSON.parse(lastSent), 0)) return;
-    state[MessageKeys.PLAYER_VOLUME] = volumeTarget;
-  }
+  var held = heldValues();
+  state = withValues(state, held);
+  // Wait for the change to settle if nothing else is different
+  if (!force && lastSent && JSON.stringify(state) === JSON.stringify(withValues(JSON.parse(lastSent), held))) return;
   var json = JSON.stringify(state);
   if (!force && json === lastSent) return;
   lastSent = json;
@@ -389,6 +408,8 @@ function fetchState(callback) {
         state = {};
         state[MessageKeys.PLAYER_STATE] = data.state === 'play' ? 1 : (data.state === 'pause' ? 2 : 0);
         state[MessageKeys.PLAYER_VOLUME] = typeof data.volume === 'number' ? data.volume : 50;
+        state[MessageKeys.PLAYER_SHUFFLE] = data.shuffle ? 1 : 0;
+        state[MessageKeys.PLAYER_REPEAT] = Math.max(0, RepeatModes.indexOf(data.repeat));
       } catch (e) {
         state = null;
         console.log('Error parsing player state: ' + e);
@@ -537,6 +558,42 @@ function clip(text, maxBytes) {
     text = text.slice(0, -1).replace(/[\uD800-\uDBFF]$/, '');
   }
   return text;
+}
+
+// Change shuffle or repeat. One request at a time, always ending on the latest value.
+function setOption(key, name, value, toParam) {
+  var change = optionChanges[key] || (optionChanges[key] = {});
+  change.value = value;
+  change.holdUntil = Date.now() + VOLUME_SETTLE_MS;
+  clearTimeout(change.timer);
+  change.timer = setTimeout(function() { refreshState(false); }, VOLUME_SETTLE_MS + 100);
+  change.pending = true;
+
+  function send() {
+    if (change.busy || !change.pending) return;
+    change.busy = true;
+    change.pending = false;
+    httpPut(Config.OWNTONE_BASE + '/api/player/' + name + '?state=' + toParam(change.value), function(status) {
+      change.busy = false;
+      if (status !== 200 && status !== 204) {
+        console.log('Set ' + name + ' failed: ' + status);
+        if (!change.pending) {
+          change.holdUntil = 0;
+          refreshState(true);
+        }
+      }
+      send();
+    });
+  }
+  send();
+}
+
+function setShuffle(value) {
+  setOption(MessageKeys.PLAYER_SHUFFLE, 'shuffle', value ? 1 : 0, function(v) { return v ? 'true' : 'false'; });
+}
+
+function setRepeat(value) {
+  setOption(MessageKeys.PLAYER_REPEAT, 'repeat', value, function(v) { return RepeatModes[v] || 'off'; });
 }
 
 function search(type, query) {
@@ -1058,6 +1115,14 @@ Pebble.addEventListener('appmessage', function(e) {
       addToQueue(arg('URI'), arg('TYPE'), arg('QUEUE_MODE'));
       break;
       
+    case Commands.SET_SHUFFLE:
+      setShuffle(arg('PLAYER_SHUFFLE'));
+      break;
+
+    case Commands.SET_REPEAT:
+      setRepeat(arg('PLAYER_REPEAT'));
+      break;
+
     case Commands.GET_ARTIST_ALBUMS:
       getArtistAlbums(arg('URI'), arg('RESULT_COUNT'));
       break;

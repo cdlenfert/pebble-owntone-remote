@@ -91,7 +91,7 @@ pebble install --phone <phone-ip>
 Quick Navigation
 **Long-press SELECT button (500ms) for instant navigation:**
 - From **any menu** (Main Menu, Favorites, Search, Random): Jump to **Player**
-- From **Player**: Jump to **Outputs** list
+- From **Player**: Open the **Playback** menu (Outputs, Shuffle, Repeat)
 - From **Output Volume window**: Jump to **Player**
 - **Results** list: Long-press shows Play now / Play next / Play last, or an artist's albums
 - **Outputs list** preserves existing behavior: Long-press toggles output on/off

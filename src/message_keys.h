@@ -22,6 +22,8 @@ typedef enum {
   CMD_PLAY_QUEUE_ITEM = 17,
   CMD_STOP_UPDATES = 18, // Phone stops pushing player state (GET_PLAYER_STATE restarts it)
   CMD_GET_ARTIST_ALBUMS = 20,
+  CMD_SET_SHUFFLE = 21,
+  CMD_SET_REPEAT = 22,
   CMD_CHECK_UPDATES = 19 // Wakes the phone app; it answers only if something changed
 } CommandType;
 
@@ -60,6 +62,8 @@ typedef enum {
   KEY_PLAYER_ARTIST = 42,
   KEY_PLAYER_ALBUM = 43,
   KEY_PLAYER_VOLUME = 44,
+  KEY_PLAYER_SHUFFLE = 45,  // 0 or 1
+  KEY_PLAYER_REPEAT = 46,   // RepeatMode
   
   KEY_OUTPUT_COUNT = 50,
   KEY_OUTPUT_NAME_BASE = 60,
@@ -117,6 +121,13 @@ typedef enum {
   PLAYER_STATE_PLAYING = 1,
   PLAYER_STATE_PAUSED = 2
 } PlayerState;
+
+// Repeat modes, in the order the playback menu steps through them
+typedef enum {
+  REPEAT_MODE_OFF = 0,
+  REPEAT_MODE_ALL = 1,
+  REPEAT_MODE_ONE = 2
+} RepeatMode;
 
 // Favorites key layout helpers.
 // Wire values intentionally kept as-is to avoid breaking the JS bridge.

@@ -134,8 +134,8 @@ static TextLayer *s_volume_layer;
 static ActionBarLayer *s_volume_action_bar;
 static GBitmap *s_icon_vol_up;
 static GBitmap *s_icon_vol_down;
-static GBitmap *s_icon_play;
-static GBitmap *s_icon_pause;
+static GBitmap *s_icon_select;          // play or pause, whichever is showing
+static uint32_t s_icon_select_resource;
 static char s_current_output_id[MAX_STRING_LENGTH];
 static char s_current_output_name[MAX_STRING_LENGTH];
 static int s_current_output_volume;
@@ -161,13 +161,14 @@ static void output_volume_window_refresh(void) {
 }
 
 static void update_output_play_pause_icon(void) {
-  if (s_volume_action_bar) {
-    if (s_output_player_state == PLAYER_STATE_PLAYING) {
-      action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_SELECT, s_icon_pause);
-    } else {
-      action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_SELECT, s_icon_play);
-    }
-  }
+  uint32_t resource = s_output_player_state == PLAYER_STATE_PLAYING ? RESOURCE_ID_ICON_PAUSE
+                                                                    : RESOURCE_ID_ICON_PLAY;
+  if (s_icon_select && resource == s_icon_select_resource) return;
+  action_bar_layer_clear_icon(s_volume_action_bar, BUTTON_ID_SELECT);
+  if (s_icon_select) gbitmap_destroy(s_icon_select);
+  s_icon_select = gbitmap_create_with_resource(resource);
+  s_icon_select_resource = resource;
+  if (s_icon_select) action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_SELECT, s_icon_select);
 }
 
 static void output_volume_player_state_handler(PlayerState state, const char *track, const char *artist, const char *album, int volume) {
@@ -235,16 +236,9 @@ static void volume_window_load(Window *window) {
   action_bar_layer_add_to_window(s_volume_action_bar, window);
   action_bar_layer_set_click_config_provider(s_volume_action_bar, volume_click_config_provider);
   
-  // Load icons from resources
-  s_icon_vol_up = gbitmap_create_with_resource(RESOURCE_ID_ICON_VOLUME_UP);
-  s_icon_vol_down = gbitmap_create_with_resource(RESOURCE_ID_ICON_VOLUME_DOWN);
-  s_icon_play = gbitmap_create_with_resource(RESOURCE_ID_ICON_PLAY);
-  s_icon_pause = gbitmap_create_with_resource(RESOURCE_ID_ICON_PAUSE);
-  
-  action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_UP, s_icon_vol_up);
-  action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_DOWN, s_icon_vol_down);
-  action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_SELECT, s_icon_play); // Default to play icon
-  
+  // Icons are loaded in volume_window_appear, when the outputs list behind this
+  // window has freed its memory.
+
   // Adjust bounds for action bar
   bounds.size.w -= ACTION_BAR_WIDTH;
   
@@ -268,10 +262,9 @@ static void volume_window_unload(Window *window) {
   text_layer_destroy(s_name_layer);
   text_layer_destroy(s_volume_layer);
   action_bar_layer_destroy(s_volume_action_bar);
-  gbitmap_destroy(s_icon_vol_up);
-  gbitmap_destroy(s_icon_vol_down);
-  gbitmap_destroy(s_icon_play);
-  gbitmap_destroy(s_icon_pause);
+  if (s_icon_vol_up)   { gbitmap_destroy(s_icon_vol_up);   s_icon_vol_up = NULL; }
+  if (s_icon_vol_down) { gbitmap_destroy(s_icon_vol_down); s_icon_vol_down = NULL; }
+  if (s_icon_select)   { gbitmap_destroy(s_icon_select);   s_icon_select = NULL; }
   
   // Destroy the window itself
   window_destroy(window);
@@ -279,15 +272,8 @@ static void volume_window_unload(Window *window) {
 }
 
 static void volume_window_appear(Window *window) {
-  // Retry any icon loads that failed in window_load due to heap pressure.
-  // This fires after outputs window_disappear (which frees the MenuLayer),
-  // so more heap is available here than during window_load.
   if (!s_icon_vol_up)  s_icon_vol_up  = gbitmap_create_with_resource(RESOURCE_ID_ICON_VOLUME_UP);
   if (!s_icon_vol_down) s_icon_vol_down = gbitmap_create_with_resource(RESOURCE_ID_ICON_VOLUME_DOWN);
-  if (!s_icon_play)    s_icon_play    = gbitmap_create_with_resource(RESOURCE_ID_ICON_PLAY);
-  if (!s_icon_pause)   s_icon_pause   = gbitmap_create_with_resource(RESOURCE_ID_ICON_PAUSE);
-
-  // Re-apply action bar icons in case any were missing on window_load
   if (s_icon_vol_up)  action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_UP, s_icon_vol_up);
   if (s_icon_vol_down) action_bar_layer_set_icon(s_volume_action_bar, BUTTON_ID_DOWN, s_icon_vol_down);
   update_output_play_pause_icon();

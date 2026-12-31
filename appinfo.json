@@ -42,6 +42,8 @@
     "PLAYER_ARTIST": 42,
     "PLAYER_ALBUM": 43,
     "PLAYER_VOLUME": 44,
+    "PLAYER_SHUFFLE": 45,
+    "PLAYER_REPEAT": 46,
     "OUTPUT_COUNT": 50,
     "OUTPUT_NAME_0": 60,
     "OUTPUT_NAME_1": 61,
@@ -200,54 +202,70 @@
         "menuIcon": true
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_PLAY",
-        "file": "images/icon_play.png"
+        "file": "images/icon_play.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_PAUSE",
-        "file": "images/icon_pause.png"
+        "file": "images/icon_pause.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_NEXT",
-        "file": "images/icon_next.png"
+        "file": "images/icon_next.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_PREV",
-        "file": "images/icon_prev.png"
+        "file": "images/icon_prev.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_VOLUME_UP",
-        "file": "images/icon_volume_up.png"
+        "file": "images/icon_volume_up.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_VOLUME_DOWN",
-        "file": "images/icon_volume_down.png"
+        "file": "images/icon_volume_down.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_ELLIPSIS",
-        "file": "images/icon_ellipsis.png"
+        "file": "images/icon_ellipsis.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_HEADER_FAVORITES",
-        "file": "images/icon_header_heart.png"
+        "file": "images/icon_header_heart.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_HEADER_SEARCH",
-        "file": "images/icon_header_search.png"
+        "file": "images/icon_header_search.png",
+        "storageFormat": "pbi"
       },
       {
-        "type": "png",
+        "type": "bitmap",
         "name": "ICON_HEADER_RANDOM",
-        "file": "images/icon_header_random.png"
+        "file": "images/icon_header_random.png",
+        "storageFormat": "pbi"
+      },
+      {
+        "type": "bitmap",
+        "name": "ICON_HEADER_PLAYBACK",
+        "file": "images/icon_header_playback.png",
+        "storageFormat": "pbi"
       },
       {
         "type": "png",

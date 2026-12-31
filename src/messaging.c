@@ -27,6 +27,8 @@ static char s_cached_track[MAX_STRING_LENGTH] = {0};
 static char s_cached_artist[MAX_STRING_LENGTH] = {0};
 static char s_cached_album[MAX_STRING_LENGTH] = {0};
 static int s_cached_volume = 50;
+static int8_t s_cached_shuffle = -1;  // -1 = not known yet
+static int8_t s_cached_repeat = -1;
 // Vibration setting received from phone (1=default,2=strong,3=off)
 static int s_vibration_level = VIBRATION_DEFAULT;
 
@@ -63,7 +65,6 @@ static bool s_updates_requested = false;
 static AppTimer *s_check_timer = NULL;
 
 void message_init(void) {
-  APP_LOG(APP_LOG_LEVEL_INFO, "messaging: message_init() called");
   app_message_register_inbox_received(inbox_received_callback);
   app_message_register_inbox_dropped(inbox_dropped_callback);
   app_message_register_outbox_failed(outbox_failed_callback);
@@ -72,7 +73,6 @@ void message_init(void) {
     s_vibration_level = persist_read_int(PERSIST_KEY_VIBRATION);
   }
   app_message_open(PLATFORM_INBOX_SIZE, PLATFORM_OUTBOX_SIZE);
-  APP_LOG(APP_LOG_LEVEL_INFO, "messaging: app_message_open() done");
 }
 
 void message_deinit(void) {
@@ -153,6 +153,8 @@ static bool command_supersedes(const PendingCommand *a, uint8_t b, const char *b
     case CMD_STOP_UPDATES:
       return a->cmd == CMD_GET_PLAYER_STATE || a->cmd == CMD_STOP_UPDATES;
     case CMD_SET_VOLUME:
+    case CMD_SET_SHUFFLE:
+    case CMD_SET_REPEAT:
     case CMD_GET_OUTPUTS:
     case CMD_GET_QUEUE:
     case CMD_GET_FAVORITES:
@@ -262,6 +264,17 @@ void message_send_get_artist_albums(const char *artist_uri) {
 }
 #endif
 
+// The new setting shows right away; the phone corrects it if OwnTone refuses.
+void message_send_set_shuffle(bool on) {
+  s_cached_shuffle = on;
+  send_queue_add(CMD_SET_SHUFFLE, NO_TYPE, 0, NULL, KEY_PLAYER_SHUFFLE, on);
+}
+
+void message_send_set_repeat(RepeatMode mode) {
+  s_cached_repeat = mode;
+  send_queue_add(CMD_SET_REPEAT, NO_TYPE, 0, NULL, KEY_PLAYER_REPEAT, mode);
+}
+
 void message_send_play_queue_item(int item_id) {
   send_queue_add(CMD_PLAY_QUEUE_ITEM, NO_TYPE, 0, NULL, KEY_QUEUE_ITEM_ID, item_id);
 }
@@ -324,6 +337,10 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     strncpy(s_cached_album, album, sizeof(s_cached_album)-1);
     s_cached_album[sizeof(s_cached_album)-1] = '\0';
     s_cached_volume = volume;
+    if (dict_find(iterator, KEY_PLAYER_SHUFFLE)) {
+      s_cached_shuffle = read_int(iterator, KEY_PLAYER_SHUFFLE);
+      s_cached_repeat = read_int(iterator, KEY_PLAYER_REPEAT);
+    }
     s_have_cached_player = true;
 
     
@@ -489,6 +506,9 @@ void message_get_cached_player_state(PlayerState *state, char *track, char *arti
   if (album) strncpy(album, s_cached_album, MAX_STRING_LENGTH-1);
   if (volume) *volume = s_cached_volume;
 }
+
+int message_get_shuffle(void) { return s_cached_shuffle; }
+int message_get_repeat(void)  { return s_cached_repeat; }
 
 void message_replay_player_state(void) {
   if (s_have_cached_player && s_player_callback) {

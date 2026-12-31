@@ -16,7 +16,7 @@ static int s_count = 0;
 // Heap-allocated on demand so the ~960 byte name buffer is only resident
 // while the favorites window is open (important on Aplite's limited RAM).
 static char *s_names[MAX_FAVORITES];
-static int s_types[MAX_FAVORITES];
+static uint8_t s_types[MAX_FAVORITES];
 
 // Use centralized vibration helper from messaging.c
 

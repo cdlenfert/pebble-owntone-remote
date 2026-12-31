@@ -38,6 +38,10 @@ const char *message_get_cached_track(void);
 const char *message_get_cached_artist(void);
 const char *message_get_cached_album(void);
 
+// Shuffle (0 or 1) and repeat (RepeatMode) as last reported, or -1 if not known yet.
+int message_get_shuffle(void);
+int message_get_repeat(void);
+
 // Deliver the cached state to the registered player callback again.
 void message_replay_player_state(void);
 
@@ -54,6 +58,8 @@ void message_send_set_output_exclusive(const char *output_id);
 void message_send_toggle_output(const char *output_id);
 void message_send_set_output_volume(const char *output_id, int volume);
 void message_send_get_favorites(void);
+void message_send_set_shuffle(bool on);
+void message_send_set_repeat(RepeatMode mode);
 void message_send_get_artist_albums(const char *artist_uri);
 void message_send_play_queue_item(int item_id);
 
